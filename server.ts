@@ -2,6 +2,59 @@ import express from "express";
 import { createServer as createViteServer } from "vite";
 import cors from "cors";
 import ytdl from "@distube/ytdl-core";
+import { mkdirSync, promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import ffmpegPath from "ffmpeg-static";
+import multer from "multer";
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 500 * 1024 * 1024,
+  },
+});
+
+const ensureBinaryPath = (binaryPath: string | null | undefined, label: string) => {
+  if (!binaryPath) {
+    throw new Error(`${label} binary is not available in the current environment.`);
+  }
+
+  return binaryPath;
+};
+
+const runProcess = (command: string, args: string[], label: string) => {
+  return new Promise<{ stderr: string }>((resolve, reject) => {
+    console.log(`[${label}] Launching process`, {
+      command,
+      args,
+      cwd: process.cwd(),
+    });
+
+    const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    let stderr = '';
+
+    child.stderr.on('data', (chunk) => {
+      const text = chunk.toString();
+      stderr += text;
+      process.stderr.write(text);
+    });
+
+    child.on('error', (error) => {
+      console.error(`[${label}] Process spawn error:`, error);
+      reject(error);
+    });
+    child.on('close', (code) => {
+      if (code === 0) {
+        resolve({ stderr });
+        return;
+      }
+
+      reject(new Error(`${label} failed with exit code ${code}: ${stderr}`));
+    });
+  });
+};
 
 async function startServer() {
   const app = express();
@@ -18,6 +71,102 @@ async function startServer() {
   app.get("/api/config", (req, res) => {
     res.json({ geminiApiKey: process.env.GEMINI_API_KEY });
   });
+
+  const handleSplitMedia: express.RequestHandler = async (req, res) => {
+    console.log("--- CHUNKING STARTED ---");
+    let tempDir = "";
+
+    try {
+      const requestWithFile = req as typeof req & {
+        file?: { originalname?: string; buffer: Buffer };
+        body: Record<string, unknown>;
+      };
+      const file = requestWithFile.file;
+      const startSec = Number.parseFloat(String(requestWithFile.body.startSec ?? "0"));
+      const durationSec = Number.parseFloat(String(requestWithFile.body.durationSec ?? "0"));
+
+      if (!file) {
+        return res.status(400).json({ error: "Missing media file" });
+      }
+
+      if (!Number.isFinite(startSec) || startSec < 0 || !Number.isFinite(durationSec) || durationSec <= 0) {
+        return res.status(400).json({ error: "Invalid segment window" });
+      }
+
+      const ffmpegBinaryPath = ensureBinaryPath(ffmpegPath, 'ffmpeg');
+      const ffmpegBinaryPathForLog = process.platform === 'win32' ? path.normalize(ffmpegBinaryPath) : ffmpegBinaryPath;
+      const tempChunksRoot = path.resolve(os.tmpdir(), 'temp_chunks');
+      mkdirSync(tempChunksRoot, { recursive: true });
+      tempDir = path.resolve(tempChunksRoot, `timlul-segment-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+      mkdirSync(tempDir, { recursive: true });
+      const inputExtension = path.extname(file.originalname || '') || '.bin';
+      const inputPath = path.resolve(tempDir, `input${inputExtension}`);
+      const outputPath = path.resolve(tempDir, 'segment.mp3');
+
+      console.log('[SplitMedia] Request details', {
+        originalName: file.originalname || null,
+        startSec,
+        durationSec,
+        ffmpegBinaryPath: ffmpegBinaryPathForLog,
+        tempChunksRoot,
+        tempDir,
+        inputPath,
+        outputPath,
+      });
+
+      await fs.writeFile(inputPath, file.buffer);
+      const processResult = await runProcess(
+        ffmpegBinaryPathForLog,
+        [
+          '-y',
+          '-ss',
+          startSec.toString(),
+          '-i',
+          inputPath,
+          '-t',
+          durationSec.toString(),
+          '-vn',
+          '-ac',
+          '1',
+          '-ar',
+          '16000',
+          '-c:a',
+          'libmp3lame',
+          '-b:a',
+          '64k',
+          outputPath,
+        ],
+        'ffmpeg media segment'
+      );
+
+      if (processResult.stderr.trim()) {
+        console.error('[SplitMedia] FFmpeg stderr:', processResult.stderr);
+      }
+
+      const outputBuffer = await fs.readFile(outputPath);
+      console.log('[SplitMedia] Segment created successfully', {
+        outputPath,
+        bytes: outputBuffer.byteLength,
+      });
+      res.setHeader('Content-Type', 'audio/mpeg');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(outputBuffer);
+    } catch (error: any) {
+      console.error('[SplitMedia] Media segmenting error:', error?.message || error);
+      if (error?.stack) {
+        console.error('[SplitMedia] Stack:', error.stack);
+      }
+      res.status(500).json({ error: error?.message || 'Failed to create media segment' });
+    } finally {
+      if (tempDir) {
+        console.log('[SplitMedia] Cleaning up temp directory', { tempDir });
+        await fs.rm(tempDir, { recursive: true, force: true });
+      }
+    }
+  };
+
+  app.post("/api/media-segment", upload.single("file"), handleSplitMedia);
+  app.post("/api/split-media", upload.single("file"), handleSplitMedia);
 
   app.post("/api/youtube", async (req, res) => {
     try {

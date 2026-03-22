@@ -32,16 +32,20 @@ interface TranscriptionItem {
   inputType: InputType;
   transcriptionType?: TranscriptionType;
   originalWordCount: number | null;
+  rawWordCount?: number;
   approximateWordCount?: number;
   resultWordCount: number;
+  formattedWordCount?: number;
   elapsedTime: number;
   status: 'idle' | 'processing' | 'completed' | 'error';
   statusMsg: string | null;
   resultText: string;
+  formattedText?: string;
   error?: string;
   isExpanded: boolean;
   rawContent?: string;
   originalText?: string;
+  rawText?: string;
   rawFile?: File;
   processedChunks?: string[];
   totalChunks?: number;
@@ -67,7 +71,7 @@ interface ShareModalProps {
   items: TranscriptionItem[];
 }
 
-const APP_VERSION = '5.22';
+const APP_VERSION = '5.28';
 const HISTORY_STORAGE_KEY = 'transcriptionHistory';
 const API_KEY_STORAGE_KEY = 'gemini_api_key';
 const FOLDER_ORDER_STORAGE_KEY = 'customFolderOrder';
@@ -147,19 +151,25 @@ const normalizeHistoryItemRecord = (
   item: Record<string, unknown>,
   options: { treatProcessingAsError: boolean }
 ): TranscriptionItem => {
-  const resultText = typeof item.resultText === 'string' ? item.resultText : '';
-  const originalText = typeof item.originalText === 'string' ? item.originalText : undefined;
+  const formattedText = typeof item.formattedText === 'string'
+    ? item.formattedText
+    : typeof item.resultText === 'string'
+      ? item.resultText
+      : '';
+  const rawText = typeof item.rawText === 'string'
+    ? item.rawText
+    : typeof item.originalText === 'string'
+      ? item.originalText
+      : undefined;
   const rawContent = typeof item.rawContent === 'string' ? item.rawContent : undefined;
-  const importedStatus = isTranscriptionStatus(item.status) ? item.status : resultText ? 'completed' : 'idle';
+  const importedStatus = isTranscriptionStatus(item.status) ? item.status : formattedText ? 'completed' : 'idle';
   const status = options.treatProcessingAsError && importedStatus === 'processing' ? 'error' : importedStatus;
-  const wordCount = Math.max(
-    toFiniteNumber(item.resultWordCount) ?? 0,
-    toFiniteNumber(item.approximateWordCount) ?? 0,
-    toFiniteNumber(item.originalWordCount) ?? 0,
-    countWords(resultText),
-    countWords(originalText || ''),
-    countWords(rawContent || ''),
-  );
+  const rawWordCount = toFiniteNumber(item.rawWordCount)
+    ?? toFiniteNumber(item.originalWordCount)
+    ?? countWords(rawText || rawContent || '');
+  const formattedWordCount = toFiniteNumber(item.formattedWordCount)
+    ?? toFiniteNumber(item.resultWordCount)
+    ?? countWords(formattedText);
 
   return {
     id: typeof item.id === 'string' && item.id.trim() ? item.id.trim() : crypto.randomUUID(),
@@ -168,19 +178,23 @@ const normalizeHistoryItemRecord = (
     title: typeof item.title === 'string' && item.title.trim() ? item.title.trim() : 'תמלול ללא כותרת',
     inputType: isInputType(item.inputType) ? item.inputType : 'text',
     transcriptionType: isTranscriptionType(item.transcriptionType) ? item.transcriptionType : undefined,
-    originalWordCount: toFiniteNumber(item.originalWordCount),
+    originalWordCount: rawWordCount,
+    rawWordCount,
     approximateWordCount: toFiniteNumber(item.approximateWordCount) ?? undefined,
-    resultWordCount: wordCount,
+    resultWordCount: formattedWordCount,
+    formattedWordCount,
     elapsedTime: toFiniteNumber(item.elapsedTime) ?? 0,
     status,
     statusMsg: typeof item.statusMsg === 'string' && status === 'processing' ? item.statusMsg : null,
-    resultText,
+    resultText: formattedText,
+    formattedText,
     error: status === 'error'
       ? (typeof item.error === 'string' && item.error.trim() ? item.error : importedStatus === 'processing' ? INTERRUPTED_PROCESSING_ERROR : undefined)
       : undefined,
     isExpanded: typeof item.isExpanded === 'boolean' ? item.isExpanded : false,
     rawContent,
-    originalText,
+    originalText: rawText,
+    rawText,
     processedChunks: getStringArray(item.processedChunks),
     totalChunks: toFiniteNumber(item.totalChunks) ?? undefined,
     folder: typeof item.folder === 'string' && item.folder.trim() ? item.folder.trim() : 'ראשי',
@@ -1381,13 +1395,16 @@ export default function App() {
         inputType,
         transcriptionType,
         originalWordCount: inputText.trim().split(/\s+/).filter(w => w.length > 0).length,
+        rawWordCount: inputText.trim().split(/\s+/).filter(w => w.length > 0).length,
         approximateWordCount: approxWordCount ?
         parseInt(approxWordCount) : undefined,
         resultWordCount: 0,
+        formattedWordCount: 0,
         elapsedTime: 0,
         status: 'processing',
         statusMsg: 'מתחיל עיבוד...',
         resultText: '',
+        formattedText: '',
         isExpanded: true,
         rawContent: inputText,
         folder: 'ראשי',
@@ -1419,12 +1436,18 @@ export default function App() {
         await formatLesson(
           content,
           inputType,
-          (text) => updateHistoryItem(id, { resultText: text, resultWordCount: text.trim().split(/\s+/).filter(w => w.length > 0).length }),
+          (text) => updateHistoryItem(id, {
+            resultText: text,
+            formattedText: text,
+            resultWordCount: countWords(text),
+            formattedWordCount: countWords(text),
+          }),
           (statusMsg) => updateHistoryItem(id, { statusMsg }),
           (origText) => updateHistoryItem(id, { 
-           
-            originalWordCount: origText.trim().split(/\s+/).filter(w => w.length > 0).length,
-            originalText: origText
+            originalWordCount: countWords(origText),
+            rawWordCount: countWords(origText),
+            originalText: origText,
+            rawText: origText
           }),
           (total) => updateHistoryItem(id, { totalChunks: total }),
           undefined,
@@ -1462,12 +1485,15 @@ export default function App() {
           inputType: 'file',
           transcriptionType,
           originalWordCount: null,
+          rawWordCount: undefined,
           approximateWordCount: approxWordCount ? parseInt(approxWordCount) : undefined,
           resultWordCount: 0,
+          formattedWordCount: 0,
           elapsedTime: 0,
           status: 'idle',
           statusMsg: 'ממתין לתחילת עיבוד...',
           resultText: '',
+          formattedText: '',
   
           isExpanded: false,
           rawFile: file,
@@ -1525,11 +1551,17 @@ export default function App() {
     abortControllers.current[id] = abortController;
 
     try {
-      await continueTranscription(
+      const currentRawText = item.rawText || item.originalText || item.rawContent || '';
+      const continuedRawText = await continueTranscription(
         content,
         item.inputType,
-        item.resultText,
-        (text) => updateHistoryItem(id, { resultText: text, resultWordCount: text.trim().split(/\s+/).filter(w => w.length > 0).length }),
+        currentRawText,
+        (text) => updateHistoryItem(id, {
+          originalText: text,
+          rawText: text,
+          originalWordCount: countWords(text),
+          rawWordCount: countWords(text),
+        }),
         (statusMsg) => updateHistoryItem(id, { statusMsg }),
         item.approximateWordCount,
         abortController.signal,
@@ -1538,6 +1570,47 @@ export default function App() {
         item.transcriptionType,
         item.customPrompt
       );
+
+      updateHistoryItem(id, {
+        originalText: continuedRawText,
+        rawText: continuedRawText,
+        originalWordCount: countWords(continuedRawText),
+        rawWordCount: countWords(continuedRawText),
+        resultText: '',
+        formattedText: '',
+        resultWordCount: 0,
+        formattedWordCount: 0,
+        processedChunks: undefined,
+      });
+
+      await formatLesson(
+        continuedRawText,
+        'text',
+        (text) => updateHistoryItem(id, {
+          resultText: text,
+          formattedText: text,
+          resultWordCount: countWords(text),
+          formattedWordCount: countWords(text),
+        }),
+        (statusMsg) => updateHistoryItem(id, { statusMsg }),
+        (origText) => updateHistoryItem(id, {
+          originalText: origText,
+          rawText: origText,
+          originalWordCount: countWords(origText),
+          rawWordCount: countWords(origText),
+        }),
+        (total) => updateHistoryItem(id, { totalChunks: total }),
+        undefined,
+        (chunks) => updateHistoryItem(id, { processedChunks: chunks }),
+        item.approximateWordCount,
+        abortController.signal,
+        item.speakerNames,
+        item.transcriptionType,
+        item.customPrompt,
+        item.lessonSpeaker,
+        item.lessonTopic
+      );
+
       updateHistoryItem(id, { status: 'completed', statusMsg: null });
     } catch (err: any) {
       if (err.name === 'AbortError' || err.message === 'AbortError') {
@@ -1563,7 +1636,9 @@ export default function App() {
       error: undefined,
       isExpanded: true,
       resultText: '',
+      formattedText: '',
       resultWordCount: 0,
+      formattedWordCount: 0,
       elapsedTime: 0,
       processedChunks: undefined
     });
@@ -1576,7 +1651,12 @@ export default function App() {
       await formatLesson(
         item.originalText,
         'text',
-        (text) => updateHistoryItem(id, { resultText: text, resultWordCount: text.trim().split(/\s+/).filter(w => w.length > 0).length }),
+        (text) => updateHistoryItem(id, {
+          resultText: text,
+          formattedText: text,
+          resultWordCount: countWords(text),
+          formattedWordCount: countWords(text),
+        }),
         (statusMsg) => updateHistoryItem(id, { statusMsg }),
         undefined,
         (total) => updateHistoryItem(id, { totalChunks: total }),
@@ -1636,7 +1716,9 @@ export default function App() {
       isExpanded: true,
       ...(isRestarting ? {
         resultText: '',
+        formattedText: '',
         resultWordCount: 0,
+        formattedWordCount: 0,
         elapsedTime: 0,
         processedChunks: undefined
    
@@ -1653,12 +1735,18 @@ export default function App() {
       await formatLesson(
         content,
         item.inputType,
-        (text) => updateHistoryItem(id, { resultText: text, resultWordCount: text.trim().split(/\s+/).filter(w => w.length > 0).length }),
+        (text) => updateHistoryItem(id, {
+          resultText: text,
+          formattedText: text,
+          resultWordCount: countWords(text),
+          formattedWordCount: countWords(text),
+        }),
         (statusMsg) => updateHistoryItem(id, { statusMsg }),
         (origText) => updateHistoryItem(id, { 
-          originalWordCount: origText.trim().split(/\s+/).filter(w => w.length > 0).length,
-        
-          originalText: origText
+          originalWordCount: countWords(origText),
+          rawWordCount: countWords(origText),
+          originalText: origText,
+          rawText: origText
         }),
         (total) => updateHistoryItem(id, { totalChunks: total }),
         isRestarting ? undefined : item.processedChunks,
@@ -2632,7 +2720,9 @@ setNewTabName(""); }} className="text-xs text-slate-500 hover:text-slate-700">ב
                   onReprocessText={() => handleReprocessText(item.id)}
                    onEdit={(text) => updateHistoryItem(item.id, { 
                     resultText: text, 
-                    resultWordCount: text.trim().split(/\s+/).filter(w => w.length > 0).length 
+                    formattedText: text,
+                    resultWordCount: countWords(text),
+                    formattedWordCount: countWords(text),
                   })}
                   onEditTitle={(title) => updateHistoryItem(item.id, 
 { title })}

@@ -5,10 +5,12 @@ export interface HistoryComparableItem {
   resultWordCount: number;
   status: string;
   resultText: string;
+  formattedText?: string;
   updatedAt?: number;
   originalWordCount?: number | null;
   approximateWordCount?: number;
   originalText?: string;
+  rawText?: string;
   rawContent?: string;
 }
 
@@ -121,7 +123,7 @@ const statusPriority = (status: string): number => {
 };
 
 const primaryText = (item: HistoryComparableItem): string => {
-  const candidates = [item.resultText, item.originalText, item.rawContent]
+  const candidates = [item.formattedText, item.resultText, item.rawText, item.originalText, item.rawContent]
     .filter((value): value is string => typeof value === 'string');
 
   return candidates.sort((left, right) => right.length - left.length)[0] || '';
