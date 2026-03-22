@@ -24,6 +24,118 @@ const ensureBinaryPath = (binaryPath: string | null | undefined, label: string) 
   return binaryPath;
 };
 
+const SERVER_SEGMENT_DURATION_SEC = 3 * 60;
+const SERVER_SEGMENT_OVERLAP_SEC = 12;
+const SERVER_SEGMENT_STEP_SEC = SERVER_SEGMENT_DURATION_SEC - SERVER_SEGMENT_OVERLAP_SEC;
+
+interface ServerChunkWindow {
+  segmentIndex: number;
+  totalSegments: number;
+  startSec: number;
+  durationSec: number;
+}
+
+const cleanupTempChunksRoot = async (tempChunksRoot: string) => {
+  try {
+    const entries = await fs.readdir(tempChunksRoot);
+    if (entries.length === 0) {
+      await fs.rm(tempChunksRoot, { recursive: true, force: true });
+      console.log(`[Cleanup] Removed empty temp_chunks root: ${tempChunksRoot}`);
+    }
+  } catch (error: any) {
+    if (error?.code !== 'ENOENT') {
+      console.warn('[Cleanup] Failed to clean temp_chunks root:', error?.message || error);
+    }
+  }
+};
+
+const buildServerChunkWindows = (totalDurationSec: number): ServerChunkWindow[] => {
+  if (!Number.isFinite(totalDurationSec) || totalDurationSec <= 0) {
+    return [];
+  }
+
+  const windows: ServerChunkWindow[] = [];
+  let startSec = 0;
+  let segmentIndex = 0;
+  const EPSILON = 0.05;
+
+  while (startSec < totalDurationSec - EPSILON) {
+    const endSec = Math.min(startSec + SERVER_SEGMENT_DURATION_SEC, totalDurationSec);
+    const actualDurationSec = Math.max(endSec - startSec, 0);
+
+    if (actualDurationSec <= EPSILON) {
+      break;
+    }
+
+    windows.push({
+      segmentIndex,
+      totalSegments: 0,
+      startSec,
+      durationSec: actualDurationSec,
+    });
+
+    if (endSec >= totalDurationSec - EPSILON) {
+      break;
+    }
+
+    startSec += SERVER_SEGMENT_STEP_SEC;
+    segmentIndex += 1;
+  }
+
+  return windows.map((window) => ({
+    ...window,
+    totalSegments: windows.length,
+  }));
+};
+
+const resolveRequestedChunkWindow = (
+  requestedStartSec: number,
+  requestedDurationSec: number,
+  chunkIndex: number,
+  totalDurationSec: number
+) => {
+  const hasExplicitWindow = Number.isFinite(requestedStartSec) && requestedStartSec >= 0 && Number.isFinite(requestedDurationSec) && requestedDurationSec > 0;
+
+  if (Number.isInteger(chunkIndex) && chunkIndex >= 0 && Number.isFinite(totalDurationSec) && totalDurationSec > 0) {
+    const windows = buildServerChunkWindows(totalDurationSec);
+    const window = windows[chunkIndex];
+
+    if (window) {
+      // Trust the server's generated window if index is valid
+      return window;
+    }
+
+    if (hasExplicitWindow) {
+      console.warn('[SplitMedia] Chunk index mismatch detected (index out of range). Falling back to explicit window from client.', {
+        chunkIndex,
+        totalDurationSec,
+        requestedStartSec,
+        requestedDurationSec,
+        computedChunkCount: windows.length,
+      });
+      return {
+        segmentIndex: chunkIndex,
+        totalSegments: Math.max(windows.length, chunkIndex + 1),
+        startSec: requestedStartSec,
+        durationSec: requestedDurationSec,
+      };
+    }
+
+    throw new Error(`Chunk index ${chunkIndex} is outside the valid range (Server computed ${windows.length} chunks). Client did not provide valid explicit window.`);
+  }
+
+  if (!hasExplicitWindow) {
+    throw new Error('Invalid segment window: startSec or durationSec missing/invalid.');
+  }
+
+  return {
+    segmentIndex: Math.max(0, chunkIndex),
+    totalSegments: 1,
+    startSec: requestedStartSec,
+    durationSec: requestedDurationSec,
+  };
+};
+
 const runProcess = (command: string, args: string[], label: string) => {
   return new Promise<{ stderr: string }>((resolve, reject) => {
     console.log(`[${label}] Launching process`, {
@@ -59,6 +171,9 @@ const runProcess = (command: string, args: string[], label: string) => {
 async function startServer() {
   const app = express();
   const PORT = 3000;
+  const tempChunksRoot = path.resolve(os.tmpdir(), 'temp_chunks');
+
+  mkdirSync(tempChunksRoot, { recursive: true });
 
   app.use(cors());
   app.use(express.json());
@@ -82,21 +197,26 @@ async function startServer() {
         body: Record<string, unknown>;
       };
       const file = requestWithFile.file;
-      const startSec = Number.parseFloat(String(requestWithFile.body.startSec ?? "0"));
-      const durationSec = Number.parseFloat(String(requestWithFile.body.durationSec ?? "0"));
+      const requestedStartSec = Number.parseFloat(String(requestWithFile.body.startSec ?? "0"));
+      const requestedDurationSec = Number.parseFloat(String(requestWithFile.body.durationSec ?? "0"));
+      const chunkIndex = Number.parseInt(String(requestWithFile.body.chunkIndex ?? "-1"), 10);
+      const totalDurationSec = Number.parseFloat(String(requestWithFile.body.totalDurationSec ?? "0"));
 
       if (!file) {
         return res.status(400).json({ error: "Missing media file" });
       }
 
-      if (!Number.isFinite(startSec) || startSec < 0 || !Number.isFinite(durationSec) || durationSec <= 0) {
-        return res.status(400).json({ error: "Invalid segment window" });
-      }
+      console.log(`[Server] Received split request for file: ${file.originalname || 'unknown-file'}`);
+
+      const chunkWindow = resolveRequestedChunkWindow(
+        requestedStartSec,
+        requestedDurationSec,
+        chunkIndex,
+        totalDurationSec
+      );
 
       const ffmpegBinaryPath = ensureBinaryPath(ffmpegPath, 'ffmpeg');
-      const ffmpegBinaryPathForLog = process.platform === 'win32' ? path.normalize(ffmpegBinaryPath) : ffmpegBinaryPath;
-      const tempChunksRoot = path.resolve(os.tmpdir(), 'temp_chunks');
-      mkdirSync(tempChunksRoot, { recursive: true });
+      const ffmpegBinaryPathForLog = path.resolve(process.platform === 'win32' ? path.normalize(ffmpegBinaryPath) : ffmpegBinaryPath);
       tempDir = path.resolve(tempChunksRoot, `timlul-segment-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
       mkdirSync(tempDir, { recursive: true });
       const inputExtension = path.extname(file.originalname || '') || '.bin';
@@ -105,8 +225,11 @@ async function startServer() {
 
       console.log('[SplitMedia] Request details', {
         originalName: file.originalname || null,
-        startSec,
-        durationSec,
+        chunkIndex: chunkWindow.segmentIndex,
+        totalSegments: chunkWindow.totalSegments,
+        startSec: chunkWindow.startSec,
+        durationSec: chunkWindow.durationSec,
+        totalDurationSec: Number.isFinite(totalDurationSec) ? totalDurationSec : null,
         ffmpegBinaryPath: ffmpegBinaryPathForLog,
         tempChunksRoot,
         tempDir,
@@ -115,25 +238,26 @@ async function startServer() {
       });
 
       await fs.writeFile(inputPath, file.buffer);
+      console.log(`[FFmpeg] Creating segment ${chunkWindow.segmentIndex + 1} of ${chunkWindow.totalSegments}...`);
       const processResult = await runProcess(
         ffmpegBinaryPathForLog,
         [
           '-y',
           '-ss',
-          startSec.toString(),
+          chunkWindow.startSec.toString(),
           '-i',
           inputPath,
           '-t',
-          durationSec.toString(),
+          chunkWindow.durationSec.toString(),
           '-vn',
           '-ac',
           '1',
           '-ar',
-          '16000',
+          '22050',
           '-c:a',
           'libmp3lame',
           '-b:a',
-          '64k',
+          '96k',
           outputPath,
         ],
         'ffmpeg media segment'
@@ -144,6 +268,7 @@ async function startServer() {
       }
 
       const outputBuffer = await fs.readFile(outputPath);
+      console.log(`[Success] Segment saved: ${outputPath}`);
       console.log('[SplitMedia] Segment created successfully', {
         outputPath,
         bytes: outputBuffer.byteLength,
@@ -161,12 +286,23 @@ async function startServer() {
       if (tempDir) {
         console.log('[SplitMedia] Cleaning up temp directory', { tempDir });
         await fs.rm(tempDir, { recursive: true, force: true });
+        await cleanupTempChunksRoot(tempChunksRoot);
       }
     }
   };
 
   app.post("/api/media-segment", upload.single("file"), handleSplitMedia);
   app.post("/api/split-media", upload.single("file"), handleSplitMedia);
+  app.post("/api/temp-chunks/cleanup", async (_req, res) => {
+    try {
+      await fs.rm(tempChunksRoot, { recursive: true, force: true });
+      console.log(`[Cleanup] Removed temp_chunks root: ${tempChunksRoot}`);
+      res.json({ ok: true, tempChunksRoot });
+    } catch (error: any) {
+      console.error('[Cleanup] Failed to remove temp_chunks root:', error?.message || error);
+      res.status(500).json({ error: error?.message || 'Failed to cleanup temp_chunks' });
+    }
+  });
 
   app.post("/api/youtube", async (req, res) => {
     try {
@@ -263,6 +399,7 @@ async function startServer() {
   }
 
   app.listen(PORT, "0.0.0.0", () => {
+    console.log("[Server] Listening on port 3000");
     console.log(`Server running on http://localhost:${PORT}`);
   });
 }

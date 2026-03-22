@@ -38,3 +38,30 @@ export const getTranscribeChunkTaskQueueConfig = () => ({
   location: BACKEND_DEFAULTS.queueLocation,
   queueId: BACKEND_DEFAULTS.transcribeChunkTaskQueueId,
 });
+
+export interface MergeRawTranscriptTaskPayload {
+  uid: string;
+  jobId: string;
+  attemptId: string;
+  leaseOwner: string;
+  attempt: number;
+}
+
+export const getMergeRawTaskQueueConfig = () => ({
+  location: BACKEND_DEFAULTS.queueLocation,
+  queueId: BACKEND_DEFAULTS.mergeRawTaskQueueId,
+});
+
+export interface FormatTranscriptTaskPayload {
+  uid: string;
+  jobId: string;
+  artifactId: string;
+  attemptId: string;
+  leaseOwner: string;
+  attempt: number;
+}
+
+export const getFormatTranscriptTaskQueueConfig = () => ({
+  location: BACKEND_DEFAULTS.queueLocation,
+  queueId: BACKEND_DEFAULTS.formatTranscriptTaskQueueId,
+});

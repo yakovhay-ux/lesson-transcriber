@@ -2,6 +2,7 @@ import React, { useState, useRef, useEffect } from "react";
 import { FileAudio, FileText, Loader2, Upload, CheckCircle2, Clock, Link as LinkIcon, Trash2, ChevronDown, ChevronUp, History, RefreshCw, Key, Play, GripVertical, ArrowUpDown, Download, Check, Columns, Music, Video, Copy, Undo2, BookOpen, Users, Sparkles, Edit2, MoreVertical, Share2, MessageCircle, Mail, Printer, Bug, X, Settings, AlertTriangle, Lightbulb } from "lucide-react";
 import { Toaster, toast } from 'sonner';
 import { formatLesson, continueTranscription, setApiKey } from "./services/geminiService";
+import { DrivePicker } from "./DrivePicker";
 import { exportToWord, exportToTxt, exportToPdf, shareToWhatsApp, shareToEmail, shareViaWebShare, ExportItem } from "./utils/exportUtils";
 import { buildHistoryBackupFile, mergeHistoryCollections, parseHistoryBackupFile, stripNonBackupFields } from "./utils/historyBackup";
 import { clearLocalStorage, getLocalStorageItem, parseLocalStorageJSON, setLocalStorageItem } from "./utils/storage";
@@ -18,6 +19,7 @@ declare global {
       openSelectKey: () => Promise<void>;
     };
     __appRuntimeErrorListenersRegistered?: boolean;
+    __reportRuntimeError?: (type: string, msg: string, err?: unknown) => void;
   }
 }
 
@@ -71,7 +73,7 @@ interface ShareModalProps {
   items: TranscriptionItem[];
 }
 
-const APP_VERSION = '5.28';
+const APP_VERSION = '5.29';
 const HISTORY_STORAGE_KEY = 'transcriptionHistory';
 const API_KEY_STORAGE_KEY = 'gemini_api_key';
 const FOLDER_ORDER_STORAGE_KEY = 'customFolderOrder';
@@ -474,6 +476,8 @@ export const reportRuntimeError = (type: string, msg: string, err?: unknown) => 
   debugLogSubscribers.forEach((listener) => listener(entry));
   return entry;
 };
+
+window.__reportRuntimeError = reportRuntimeError;
 
 if (!window.__appRuntimeErrorListenersRegistered) {
   window.__appRuntimeErrorListenersRegistered = true;
@@ -1377,6 +1381,8 @@ export default function App() {
       msg = "שגיאת רשת בזמן הפניה לשרת התמלול (Failed to fetch). בדוק אינטרנט, VPN, חוסם פרסומות או עומס זמני ונסה שוב.";
     }
 
+    reportRuntimeError('TRANSCRIPTION_ERROR', `Processing failed for item ${id}: ${msg}`, err);
+
     updateHistoryItem(id, { status: 'error', error: msg, statusMsg: null });
   };
   const handleProcess = async () => {
@@ -1797,6 +1803,34 @@ export default function App() {
     setInputType('file');
     setIsWizardOpen(true);
   };
+  
+  const handleDriveFileSelected = async (fileUrl: string, fileName: string, fileType: string, token: string) => {
+    toast.info('מוריד קובץ מ-Google Drive...', { duration: 4000 });
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 120000); // 2 minute timeout for download
+
+      const res = await fetch(fileUrl, {
+        headers: {
+          Authorization: `Bearer ${token}`
+        },
+        signal: controller.signal
+      });
+      clearTimeout(timeoutId);
+
+      if (!res.ok) {
+        throw new Error(`Failed to download: ${res.statusText}`);
+      }
+
+      const blob = await res.blob();
+      const driveFile = new File([blob], fileName, { type: fileType || blob.type });
+      handleFilesAdded([driveFile]);
+    } catch (error) {
+      console.error("Drive download error:", error);
+      toast.error('שגיאה בהורדת הקובץ מ-Google Drive. יש לוודא שהקובץ אינו גדול מדי או שהרשת יציבה.');
+    }
+  };
+
   const onDragOver = (e: React.DragEvent) => {
     e.preventDefault();
     setIsDragging(true);
@@ -2287,9 +2321,14 @@ if ('serviceWorker' in navigator) {
             {/* File Input */}
             <div 
 className="flex flex-col h-full order-1 md:order-2">
-              <div className="flex items-center justify-end gap-2 mb-2">
-                <h3 className="text-sm font-bold text-slate-700" dir="rtl">העלאת קבצים</h3>
-                <FileAudio size={16} className="text-blue-600" />
+              <div className="flex items-center justify-between mb-2">
+                <div className="w-1/3">
+                  <DrivePicker onFileSelected={handleDriveFileSelected} />
+                </div>
+                <div className="flex items-center gap-2">
+                  <h3 className="text-sm font-bold text-slate-700" dir="rtl">העלאת קבצים</h3>
+                  <FileAudio size={16} className="text-blue-600" />
+                </div>
               </div>
               <div 
                 className={`flex-grow border-2 border-dashed rounded-lg md:rounded-xl p-4 md:p-6 flex flex-col items-center justify-center gap-2 transition-colors cursor-pointer min-h-[160px] ${isDragging ?

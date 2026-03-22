@@ -23,5 +23,14 @@ export const transcriptionChunkDocRef = (uid: string, jobId: string, chunkId: st
 export const transcriptionChunkCollectionRef = (uid: string, jobId: string) =>
   transcriptionJobDocRef(uid, jobId).collection(COLLECTIONS.transcriptionChunks);
 
+export const transcriptArtifactDocPath = (uid: string, jobId: string, artifactId: string) =>
+  `${transcriptionJobDocPath(uid, jobId)}/${COLLECTIONS.transcriptArtifacts}/${artifactId}`;
+
+export const transcriptArtifactDocRef = (uid: string, jobId: string, artifactId: string) =>
+  adminDb.doc(transcriptArtifactDocPath(uid, jobId, artifactId));
+
+export const transcriptArtifactCollectionRef = (uid: string, jobId: string) =>
+  transcriptionJobDocRef(uid, jobId).collection(COLLECTIONS.transcriptArtifacts);
+
 export const deviceDocPath = (uid: string, deviceId: string) =>
   `${userDocPath(uid)}/${COLLECTIONS.devices}/${deviceId}`;

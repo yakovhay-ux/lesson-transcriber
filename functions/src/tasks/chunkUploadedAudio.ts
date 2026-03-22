@@ -164,7 +164,7 @@ export const chunkUploadedAudio = onTaskDispatched(
           },
           metadata: {
             ...(snapshot.get('metadata') ?? {}),
-            pipelineStage: 'chunked',
+            pipelineStage: 'chunked-for-raw-extraction',
           },
         },
         { merge: true }
@@ -176,6 +176,8 @@ export const chunkUploadedAudio = onTaskDispatched(
         storagePath,
         totalChunks: chunks.length,
         sourceDurationSec,
+        chunkDurationSec: BACKEND_DEFAULTS.chunkDurationSec,
+        overlapSec: BACKEND_DEFAULTS.chunkOverlapSec,
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);

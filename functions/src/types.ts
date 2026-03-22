@@ -4,11 +4,15 @@ export const JOB_STATUSES = [
   'queued',
   'chunking',
   'transcribing',
+  'raw_extracting',
   'stitching',
+  'merging_raw',
+  'formatting',
   'processing',
   'completed',
   'error',
   'cancelled',
+  'partial_failure',
 ] as const;
 
 export const CHUNK_STATUSES = [
@@ -36,11 +40,39 @@ export const CLIENT_PLATFORMS = [
 
 export const PROVIDER_NAMES = ['gemini'] as const;
 
+export const TRANSCRIPT_ARTIFACT_KINDS = ['raw', 'formatted'] as const;
+
+export const TRANSCRIPT_ARTIFACT_STATUSES = [
+  'pending',
+  'processing',
+  'completed',
+  'error',
+] as const;
+
+export const STITCHING_WARNING_CODES = [
+  'no_confident_overlap_found',
+  'ambiguous_overlap_kept',
+  'overlap_removed',
+  'chunk_sequence_gap_detected',
+  'missing_completed_chunk',
+] as const;
+
 export type JobStatus = (typeof JOB_STATUSES)[number];
 export type JobNotificationState = (typeof JOB_NOTIFICATION_STATES)[number];
 export type ClientPlatform = (typeof CLIENT_PLATFORMS)[number];
 export type ProviderName = (typeof PROVIDER_NAMES)[number];
 export type ChunkStatus = (typeof CHUNK_STATUSES)[number];
+export type TranscriptArtifactKind = (typeof TRANSCRIPT_ARTIFACT_KINDS)[number];
+export type TranscriptArtifactStatus = (typeof TRANSCRIPT_ARTIFACT_STATUSES)[number];
+export type StitchingWarningCode = (typeof STITCHING_WARNING_CODES)[number];
+
+export interface ProcessingLease {
+  owner: string;
+  stage: 'merge_raw' | 'format_transcript';
+  acquiredAt: FirebaseFirestore.Timestamp;
+  expiresAt: FirebaseFirestore.Timestamp;
+  attemptId: string;
+}
 
 export interface ChunkArtifactDescriptor {
   chunkIndex: number;
@@ -61,6 +93,7 @@ export interface AudioChunkDocument extends ChunkArtifactDescriptor {
   uid: string;
   status: ChunkStatus;
   transcriptText?: string;
+  rawTranscriptText?: string;
   transcriptModel?: string;
   transcriptPromptVersion?: string;
   rawTextPath?: string;
@@ -76,6 +109,31 @@ export interface AudioChunkDocument extends ChunkArtifactDescriptor {
   startedAt?: FirebaseFirestore.Timestamp;
   completedAt?: FirebaseFirestore.Timestamp;
   metadata?: Record<string, unknown>;
+}
+
+export interface TranscriptArtifactDocument {
+  artifactId: string;
+  jobId: string;
+  uid: string;
+  kind: TranscriptArtifactKind;
+  status: TranscriptArtifactStatus;
+  text?: string;
+  storagePath?: string;
+  previewText?: string;
+  wordCount?: number;
+  chunkCount?: number;
+  sourceChunkIds?: string[];
+  dedupedWordCount?: number;
+  warnings?: StitchingWarningCode[];
+  processingLease?: ProcessingLease;
+  promptVersion?: string;
+  model?: string;
+  metadata?: Record<string, unknown>;
+  errorCode?: string;
+  errorMessage?: string;
+  createdAt: FirebaseFirestore.Timestamp;
+  updatedAt: FirebaseFirestore.Timestamp;
+  completedAt?: FirebaseFirestore.Timestamp;
 }
 
 export interface ChunkingMetadata {
@@ -137,13 +195,21 @@ export interface TranscriptionJobDocument {
   chunkingCompletedAt?: FirebaseFirestore.Timestamp;
   stitchingStartedAt?: FirebaseFirestore.Timestamp;
   stitchingCompletedAt?: FirebaseFirestore.Timestamp;
+  formattingStartedAt?: FirebaseFirestore.Timestamp;
+  formattingCompletedAt?: FirebaseFirestore.Timestamp;
   resultText?: string;
   resultPreview?: string;
   resultWordCount?: number;
   resultStoragePath?: string;
+  rawTranscriptArtifactId?: string;
+  formattedTranscriptArtifactId?: string;
+  rawTranscriptPreview?: string;
+  rawTranscriptWordCount?: number;
+  formattedTranscriptPreview?: string;
+  formattedTranscriptWordCount?: number;
   rawTranscriptPath?: string;
   finalTranscriptPath?: string;
-  stitchingWarnings?: string[];
+  stitchingWarnings?: StitchingWarningCode[];
   processingVersion?: string;
   chunking?: ChunkingMetadata;
   errorCode?: string;
@@ -152,6 +218,7 @@ export interface TranscriptionJobDocument {
   notificationState?: JobNotificationState;
   clientPlatform: ClientPlatform;
   deviceId?: string;
+  processingLease?: ProcessingLease;
   processingLeaseOwner?: string;
   processingLeaseExpiresAt?: FirebaseFirestore.Timestamp;
   attemptId?: string;

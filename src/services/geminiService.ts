@@ -2,6 +2,12 @@ import { GoogleGenAI, HarmCategory, HarmBlockThreshold } from "@google/genai";
 import * as mammoth from "mammoth";
 import { getLocalStorageItem, setLocalStorageItem } from "../utils/storage";
 
+declare global {
+  interface Window {
+    __reportRuntimeError?: (type: string, msg: string, err?: unknown) => void;
+  }
+}
+
 const safetySettings = [
   {
     category: HarmCategory.HARM_CATEGORY_HARASSMENT,
@@ -36,6 +42,12 @@ function getAI() {
   return new GoogleGenAI({ apiKey });
 }
 
+const reportTranscriptionRuntimeError = (type: string, msg: string, err?: unknown) => {
+  if (typeof window !== 'undefined' && typeof window.__reportRuntimeError === 'function') {
+    window.__reportRuntimeError(type, msg, err);
+  }
+};
+
 function chunkText(text: string, maxWords: number = 800): string[] {
   const words = text.trim().split(/\s+/);
   const chunks = [];
@@ -64,24 +76,46 @@ function getErrorMessage(error: unknown): string {
   return typeof error === 'string' ? error : JSON.stringify(error);
 }
 
-const RAW_VERBATIM_TRANSCRIPTION_PROMPT = "You are a raw data extraction engine. Transcribe every single word from the audio exactly as spoken. DO NOT correct spelling, DO NOT add punctuation, DO NOT summarize, and DO NOT omit repetitions or stories. Output only the raw, dry text dump.";
+const RAW_VERBATIM_TRANSCRIPTION_PROMPT = "You are a forensic transcription engine, not a summarizer. Extract the raw spoken transcript exactly as heard. Keep every stutter, false start, repetition, filler word, pause marker, unfinished sentence, side comment, story detail, and self-correction. Never clean up grammar. Never compress content. Never skip low-confidence speech. If a word is unclear, output the closest phonetic rendering instead of omitting it. Summarizing or omitting content is a catastrophic failure.";
 
-const RAW_CONTINUATION_PROMPT = "Continue extracting the raw transcript exactly from the next unheard word. Keep every word exactly as spoken. DO NOT correct spelling, DO NOT add punctuation, DO NOT summarize, and DO NOT omit repetitions or stories. Output only the newly extracted raw words that come after the existing raw transcript.";
+const RAW_CONTINUATION_PROMPT = "Continue the exact same forensic transcript from the next unheard word. Preserve every stutter, false start, repetition, filler word, hesitation, and digression. If uncertain, write the closest phonetic approximation. Do not summarize, do not clean up, and do not omit anything.";
 
-const RAW_SYSTEM_INSTRUCTION = `${RAW_VERBATIM_TRANSCRIPTION_PROMPT} If speech is low-volume, distant, muffled, noisy, or uncertain, transcribe it best-effort instead of skipping it. If a word is unclear, output the closest faithful rendering rather than omitting it.`;
+const RAW_SYSTEM_INSTRUCTION = `${RAW_VERBATIM_TRANSCRIPTION_PROMPT} Dense speech is expected. Prefer noisy-but-complete transcription over neat-but-short transcription.`;
 
-const RAW_SEGMENT_DURATION_SEC = 7 * 60;
-const RAW_SEGMENT_OVERLAP_SEC = 20;
+const RAW_SEGMENT_DURATION_SEC = 3 * 60;
+const RAW_SEGMENT_OVERLAP_SEC = 12;
 const RAW_MAX_OUTPUT_TOKENS = 8192;
-const RAW_SEGMENT_MODEL = "gemini-3-flash-preview";
+const RAW_SEGMENT_MODEL = "gemini-3.1-pro-preview";
+const RAW_SEGMENT_CONCURRENCY = 2;
+const RAW_SEGMENT_RETRY_MODELS = [RAW_SEGMENT_MODEL, "gemini-2.5-pro"];
+const RAW_SEGMENT_MAX_VALIDATION_ATTEMPTS = 2;
+const RAW_SEGMENT_RECOVERY_MIN_DURATION_SEC = 120;
+const RAW_SEGMENT_RECOVERY_OVERLAP_SEC = 8;
 
 interface MediaSegmentWindow {
   segmentIndex: number;
+  totalDurationSec: number;
   startSec: number;
   endSec: number;
   durationSec: number;
   overlapLeadSec: number;
   overlapTailSec: number;
+  requestMode?: 'indexed' | 'explicit';
+  debugLabel?: string;
+}
+
+interface RawExtractionResult {
+  rawText: string;
+  completedSegments: number;
+  totalSegments: number;
+  isComplete: boolean;
+}
+
+interface RawSegmentResult {
+  window: MediaSegmentWindow;
+  rawText: string;
+  wordCount: number;
+  wordsPerMinute: number;
 }
 
 const countTranscriptWords = (text: string) => {
@@ -90,6 +124,12 @@ const countTranscriptWords = (text: string) => {
 };
 
 const normalizeTranscriptWhitespace = (text: string) => text.replace(/\s+/gu, ' ').trim();
+
+const getSegmentLogLabel = (window: MediaSegmentWindow) => window.debugLabel || `chunk ${window.segmentIndex + 1}`;
+
+const getChunkWarningThreshold = (window: MediaSegmentWindow) => Math.max(100, Math.floor((window.durationSec / 60) * 95));
+
+const getChunkRetryThreshold = (window: MediaSegmentWindow) => Math.max(75, Math.floor((window.durationSec / 60) * 70));
 
 const appendRawText = (existingText: string, incomingText: string) => {
   const existing = normalizeTranscriptWhitespace(existingText);
@@ -146,20 +186,30 @@ const buildMediaSegmentWindows = (durationSec: number): MediaSegmentWindow[] => 
   let startSec = 0;
   let segmentIndex = 0;
 
-  while (startSec < durationSec) {
+  // Add an epsilon buffer for floating point comparisons
+  const EPSILON = 0.05;
+
+  while (startSec < durationSec - EPSILON) {
     const endSec = Math.min(startSec + RAW_SEGMENT_DURATION_SEC, durationSec);
     const actualDurationSec = Math.max(endSec - startSec, 0);
 
+    if (actualDurationSec <= EPSILON) {
+      break;
+    }
+
     windows.push({
       segmentIndex,
+      totalDurationSec: durationSec,
       startSec,
       endSec,
       durationSec: actualDurationSec,
-      overlapLeadSec: segmentIndex === 0 ? 0 : RAW_SEGMENT_OVERLAP_SEC,
-      overlapTailSec: endSec < durationSec ? Math.min(RAW_SEGMENT_OVERLAP_SEC, actualDurationSec) : 0,
+      overlapLeadSec: segmentIndex === 0 ? 0 : Math.min(RAW_SEGMENT_OVERLAP_SEC, actualDurationSec),
+      overlapTailSec: endSec < durationSec - EPSILON ? Math.min(RAW_SEGMENT_OVERLAP_SEC, actualDurationSec) : 0,
+      requestMode: 'indexed',
+      debugLabel: `chunk ${segmentIndex + 1}`,
     });
 
-    if (endSec >= durationSec) {
+    if (endSec >= durationSec - EPSILON) {
       break;
     }
 
@@ -176,22 +226,28 @@ const buildRawGenerationConfig = (diagnosticLabel: string, systemInstruction: st
   topP: 1.0,
   maxOutputTokens: RAW_MAX_OUTPUT_TOKENS,
   diagnosticLabel,
+  fallbackModels: RAW_SEGMENT_RETRY_MODELS,
 });
 
 const buildRawSegmentPrompt = (
   window: MediaSegmentWindow,
   totalSegments: number,
-  existingRawText: string,
   currentSegmentText: string,
-  isContinuationPass: boolean
+  isContinuationPass: boolean,
+  strictnessLevel: number
 ) => {
   const segmentLabel = `Segment ${window.segmentIndex + 1} of ${totalSegments}`;
+  const minimumWords = getChunkRetryThreshold(window);
+  const stricterWarning = strictnessLevel > 0
+    ? `\n\nCRITICAL FAILURE NOTICE: A previous attempt for this segment produced far too few words. This segment should contain at least ${minimumWords} words unless the audio is mostly silence. Returning a short summary, paraphrase, or compressed excerpt is unacceptable. Output the complete raw transcript.`
+    : '';
 
   if (isContinuationPass) {
     return `${RAW_CONTINUATION_PROMPT}
 
 ${segmentLabel}. Continue transcribing this same media segment from the next unheard word.
 Do not repeat any words that already appear in the raw segment tail below.
+This is a strict raw extraction task. Keep every hesitation and verbal fragment.${stricterWarning}
 
 Current raw segment tail:
 ---
@@ -199,19 +255,13 @@ ${getTranscriptTail(currentSegmentText)}
 ---`;
   }
 
-  if (window.segmentIndex === 0 || !existingRawText.trim()) {
-    return `${segmentLabel}. Transcribe this media segment exactly as spoken in the original language. Output only the raw spoken text.`;
-  }
-
-  return `${segmentLabel}. Media segments overlap by ${RAW_SEGMENT_OVERLAP_SEC} seconds.
-The existing raw transcript tail below is already transcribed from previous segments.
-Use it only as reference so you do not repeat the overlapped opening of this segment.
-Output only the NEW raw words that come after the existing raw transcript tail.
-
-Existing raw transcript tail:
----
-${getTranscriptTail(existingRawText)}
----`;
+  return `${segmentLabel}. This recording is chunked into independent ${Math.round(RAW_SEGMENT_DURATION_SEC / 60)}-minute windows with a ${RAW_SEGMENT_OVERLAP_SEC}-second overlap.
+Expect dense speech, often well above 100 words per minute.
+Transcribe every single spoken token exactly as heard, including stutters, false starts, repeated words, filler words, pauses, digressions, and partial words.
+If a word is unclear, write the closest phonetic approximation instead of skipping it.
+Do not summarize. Do not paraphrase. Do not compress. Do not omit examples, stories, or repeated explanations.
+If overlap speech appears at the beginning or end of this segment, keep it verbatim. It will be deduplicated later during merge.
+Output only the raw spoken text for this segment. A short answer is almost certainly a failure.${stricterWarning}`;
 };
 
 const buildSegmentStatus = (segmentIndex: number, totalSegments: number, detail?: string) => {
@@ -219,13 +269,75 @@ const buildSegmentStatus = (segmentIndex: number, totalSegments: number, detail?
   return detail ? `${prefix} ${detail}` : prefix;
 };
 
+const mergeOrderedRawSegmentTexts = (segments: Array<RawSegmentResult | undefined>) => {
+  let mergedText = '';
+
+  for (const segment of segments) {
+    if (!segment?.rawText) {
+      continue;
+    }
+
+    mergedText = appendRawText(mergedText, segment.rawText);
+  }
+
+  return mergedText;
+};
+
+const getContiguousMergedRawText = (segments: Array<RawSegmentResult | undefined>) => {
+  const contiguousSegments: RawSegmentResult[] = [];
+
+  for (const segment of segments) {
+    if (!segment) {
+      break;
+    }
+
+    contiguousSegments.push(segment);
+  }
+
+  return mergeOrderedRawSegmentTexts(contiguousSegments);
+};
+
+const getContiguousCompletedSegmentCount = (segments: Array<RawSegmentResult | undefined>) => {
+  let count = 0;
+
+  for (const segment of segments) {
+    if (!segment) {
+      break;
+    }
+
+    count += 1;
+  }
+
+  return count;
+};
+
+const SPLIT_MEDIA_URL = 'http://localhost:3000/api/split-media';
+const TEMP_CHUNKS_CLEANUP_URL = 'http://localhost:3000/api/temp-chunks/cleanup';
+
+const cleanupTempChunks = async () => {
+  try {
+    await fetch(TEMP_CHUNKS_CLEANUP_URL, {
+      method: 'POST',
+    });
+  } catch (error) {
+    console.warn('[Cleanup] temp_chunks cleanup request failed', error);
+    reportTranscriptionRuntimeError('TEMP_CHUNKS_CLEANUP_ERROR', 'Failed to cleanup temp_chunks after transcription', error);
+  }
+};
+
 const fetchMediaSegment = async (file: File, window: MediaSegmentWindow): Promise<Blob> => {
   const formData = new FormData();
   formData.append('file', file);
+  if (window.requestMode !== 'explicit') {
+    formData.append('chunkIndex', window.segmentIndex.toString());
+    formData.append('totalDurationSec', window.totalDurationSec.toString());
+  }
   formData.append('startSec', window.startSec.toString());
   formData.append('durationSec', window.durationSec.toString());
 
-  const response = await fetch('/api/split-media', {
+  console.log('[Client] Sending request to http://localhost:3000/api/split-media');
+
+  const response = await fetch(SPLIT_MEDIA_URL, {
     method: 'POST',
     body: formData,
   });
@@ -241,16 +353,225 @@ const fetchMediaSegment = async (file: File, window: MediaSegmentWindow): Promis
     }
 
     console.error('[SplitMedia] Server split failed', {
-      url: '/api/split-media',
+      url: SPLIT_MEDIA_URL,
       status: response.status,
       statusText: response.statusText,
       responseBody: parsedBody,
       rawResponseBody: errorText,
     });
+    reportTranscriptionRuntimeError(
+      'SPLIT_MEDIA_ERROR',
+      `Split media request failed with status ${response.status}: ${response.statusText}`,
+      parsedBody
+    );
     throw new Error(errorText || 'Failed to create media segment');
   }
 
   return response.blob();
+};
+
+const extractRawSegmentAttempt = async (
+  file: File,
+  window: MediaSegmentWindow,
+  totalSegments: number,
+  onStatus?: (status: string) => void,
+  abortSignal?: AbortSignal,
+  strictnessLevel: number = 0
+) => {
+  const segmentBlob = await fetchMediaSegment(file, window);
+  const base64Data = await fileToBase64(segmentBlob);
+  let segmentRawText = '';
+  let continuationPass = 0;
+
+  while (continuationPass < 4) {
+    let finishReason: string | null = null;
+    console.log(`[Phase 1] Sending ${getSegmentLogLabel(window)} to Gemini...`);
+    const prompt = buildRawSegmentPrompt(
+      window,
+      totalSegments,
+      segmentRawText,
+      continuationPass > 0,
+      strictnessLevel
+    );
+
+    const generatedText = await generateContentWithRetry(
+      RAW_SEGMENT_MODEL,
+      {
+        parts: [
+          {
+            inlineData: {
+              data: base64Data.split(',')[1],
+              mimeType: 'audio/mpeg',
+            },
+          },
+          { text: prompt },
+        ],
+      },
+      buildRawGenerationConfig(
+        `raw-file-segment-${window.segmentIndex + 1}${continuationPass > 0 ? `-continue-${continuationPass}` : ''}`,
+        RAW_SYSTEM_INSTRUCTION
+      ),
+      (status) => {
+        if (onStatus) {
+          onStatus(buildSegmentStatus(window.segmentIndex, totalSegments, status));
+        }
+      },
+      10,
+      undefined,
+      abortSignal,
+      (reason) => {
+        finishReason = reason;
+      }
+    );
+
+    segmentRawText = appendRawText(segmentRawText, generatedText);
+
+    if (finishReason === 'LENGTH') {
+      console.info('[TranscriptionDiag] Chunk cut off - triggering auto-continuation', {
+        segmentIndex: window.segmentIndex,
+        continuationPass,
+      });
+      continuationPass += 1;
+      continue;
+    }
+
+    break;
+  }
+
+  return segmentRawText;
+};
+
+const splitWindowForRecovery = (window: MediaSegmentWindow): MediaSegmentWindow[] => {
+  const splitPointSec = window.startSec + (window.durationSec / 2);
+  const firstEndSec = Math.min(window.startSec + window.durationSec, splitPointSec + (RAW_SEGMENT_RECOVERY_OVERLAP_SEC / 2));
+  const secondStartSec = Math.max(window.startSec, splitPointSec - (RAW_SEGMENT_RECOVERY_OVERLAP_SEC / 2));
+
+  return [
+    {
+      ...window,
+      startSec: window.startSec,
+      endSec: firstEndSec,
+      durationSec: Math.max(firstEndSec - window.startSec, 0),
+      requestMode: 'explicit',
+      debugLabel: `${getSegmentLogLabel(window)} / part A`,
+    },
+    {
+      ...window,
+      startSec: secondStartSec,
+      endSec: window.startSec + window.durationSec,
+      durationSec: Math.max((window.startSec + window.durationSec) - secondStartSec, 0),
+      requestMode: 'explicit',
+      debugLabel: `${getSegmentLogLabel(window)} / part B`,
+    },
+  ];
+};
+
+const buildRawSegmentResult = (window: MediaSegmentWindow, rawText: string): RawSegmentResult => ({
+  window,
+  rawText,
+  wordCount: countTranscriptWords(rawText),
+  wordsPerMinute: window.durationSec > 0 ? countTranscriptWords(rawText) / (window.durationSec / 60) : 0,
+});
+
+const transcribeRecoveredSplitSegment = async (
+  file: File,
+  window: MediaSegmentWindow,
+  totalSegments: number,
+  onStatus?: (status: string) => void,
+  abortSignal?: AbortSignal,
+  recoveryDepth: number = 0
+): Promise<RawSegmentResult> => {
+  const recoveryWindows = splitWindowForRecovery(window);
+  const recoveryResults: RawSegmentResult[] = [];
+
+  for (const recoveryWindow of recoveryWindows) {
+    recoveryResults.push(
+      await transcribeSingleMediaSegment(file, recoveryWindow, totalSegments, onStatus, abortSignal, recoveryDepth + 1)
+    );
+  }
+
+  const mergedRecoveryText = recoveryResults.reduce((mergedText, result) => appendRawText(mergedText, result.rawText), '');
+  const recoveredResult = buildRawSegmentResult(window, mergedRecoveryText);
+  const mergedRetryThreshold = getChunkRetryThreshold(window);
+  const mergedWarningThreshold = getChunkWarningThreshold(window);
+
+  console.warn(`[Phase 1] Recovery split completed for ${getSegmentLogLabel(window)} with ${recoveredResult.wordCount} words (${recoveredResult.wordsPerMinute.toFixed(1)} WPM).`);
+
+  if (recoveredResult.wordCount < mergedWarningThreshold) {
+    console.warn(`[Warning] Low word yield detected for merged recovery of ${getSegmentLogLabel(window)}`);
+  }
+
+  if (recoveredResult.wordCount < mergedRetryThreshold) {
+    reportTranscriptionRuntimeError(
+      'RAW_LOW_YIELD_ERROR',
+      `${getSegmentLogLabel(window)} remained below the minimum raw transcript threshold after merged recovery.`,
+      recoveredResult
+    );
+    throw new Error(`${getSegmentLogLabel(window)} returned too few words for reliable verbatim extraction.`);
+  }
+
+  return recoveredResult;
+};
+
+const transcribeSingleMediaSegment = async (
+  file: File,
+  window: MediaSegmentWindow,
+  totalSegments: number,
+  onStatus?: (status: string) => void,
+  abortSignal?: AbortSignal,
+  recoveryDepth: number = 0
+): Promise<RawSegmentResult> => {
+  let bestResult: RawSegmentResult | null = null;
+  const warningThreshold = getChunkWarningThreshold(window);
+  const retryThreshold = getChunkRetryThreshold(window);
+
+  for (let attemptIndex = 0; attemptIndex < RAW_SEGMENT_MAX_VALIDATION_ATTEMPTS; attemptIndex += 1) {
+    const segmentRawText = await extractRawSegmentAttempt(
+      file,
+      window,
+      totalSegments,
+      onStatus,
+      abortSignal,
+      attemptIndex
+    );
+    const segmentResult = buildRawSegmentResult(window, segmentRawText);
+
+    if (!bestResult || segmentResult.wordCount > bestResult.wordCount) {
+      bestResult = segmentResult;
+    }
+
+    console.log(`[Phase 1] ${getSegmentLogLabel(window)} completed with ${segmentResult.wordCount} words (${segmentResult.wordsPerMinute.toFixed(1)} WPM).`);
+
+    if (segmentResult.wordCount < warningThreshold) {
+      console.warn(`[Warning] Low word yield detected for ${getSegmentLogLabel(window)}`);
+    }
+
+    if (segmentResult.wordCount >= retryThreshold) {
+      return segmentResult;
+    }
+
+    if (attemptIndex < RAW_SEGMENT_MAX_VALIDATION_ATTEMPTS - 1) {
+      console.warn(`[Phase 1] ${getSegmentLogLabel(window)} failed hard validation (${segmentResult.wordCount} words < ${retryThreshold}). Retrying with stricter instructions...`);
+    }
+  }
+
+  if (recoveryDepth > 0) {
+    console.warn(`[Phase 1] ${getSegmentLogLabel(window)} stayed below the retry threshold after direct attempts, deferring validation until merged recovery.`);
+    return bestResult as RawSegmentResult;
+  }
+
+  if (window.durationSec >= RAW_SEGMENT_RECOVERY_MIN_DURATION_SEC && recoveryDepth === 0) {
+    console.warn(`[Phase 1] ${getSegmentLogLabel(window)} remained below the validation floor after retries. Splitting for recovery...`);
+    const recoveredResult = await transcribeRecoveredSplitSegment(file, window, totalSegments, onStatus, abortSignal, recoveryDepth);
+    return recoveredResult;
+  }
+
+  reportTranscriptionRuntimeError(
+    'RAW_LOW_YIELD_ERROR',
+    `${getSegmentLogLabel(window)} remained below the minimum raw transcript threshold after retries.`,
+    bestResult
+  );
+  throw new Error(`${getSegmentLogLabel(window)} returned too few words for reliable verbatim extraction.`);
 };
 
 const transcribeRawMediaSegments = async (
@@ -258,103 +579,89 @@ const transcribeRawMediaSegments = async (
   onOriginalText?: (text: string) => void,
   onStatus?: (status: string) => void,
   abortSignal?: AbortSignal
-) => {
+): Promise<RawExtractionResult> => {
   const durationSec = await getMediaDuration(file);
   const windows = buildMediaSegmentWindows(durationSec);
 
   if (!windows.length) {
+    reportTranscriptionRuntimeError('RAW_EXTRACTION_ERROR', 'Unable to detect media duration for pre-chunking.', file.name);
     throw new Error('לא ניתן לזהות את משך הקובץ לצורך חיתוך מקדים.');
   }
 
-  let accumulatedRawText = '';
+  const completedSegmentResults: Array<RawSegmentResult | undefined> = new Array(windows.length).fill(undefined);
+  let nextWindowIndex = 0;
+  let completedSegments = 0;
 
-  for (const window of windows) {
-    if (abortSignal?.aborted) {
-      throw new Error('AbortError');
-    }
-
-    if (onStatus) {
-      onStatus(buildSegmentStatus(window.segmentIndex, windows.length, 'Preparing audio slice...'));
-    }
-
-    const segmentBlob = await fetchMediaSegment(file, window);
-    const base64Data = await fileToBase64(segmentBlob);
-    let segmentRawText = '';
-    let continuationPass = 0;
-
-    while (continuationPass < 4) {
-      let finishReason: string | null = null;
-      const prompt = buildRawSegmentPrompt(
-        window,
-        windows.length,
-        accumulatedRawText,
-        segmentRawText,
-        continuationPass > 0
-      );
-
-      const generatedText = await generateContentWithRetry(
-        RAW_SEGMENT_MODEL,
-        {
-          parts: [
-            {
-              inlineData: {
-                data: base64Data.split(',')[1],
-                mimeType: 'audio/mpeg',
-              },
-            },
-            { text: prompt },
-          ],
-        },
-        buildRawGenerationConfig(
-          `raw-file-segment-${window.segmentIndex + 1}${continuationPass > 0 ? `-continue-${continuationPass}` : ''}`,
-          RAW_SYSTEM_INSTRUCTION
-        ),
-        (status) => {
-          if (onStatus) {
-            onStatus(buildSegmentStatus(window.segmentIndex, windows.length, status));
-          }
-        },
-        10,
-        (partialText) => {
-          const combinedSegmentText = appendRawText(segmentRawText, partialText);
-          const combinedRawText = appendRawText(accumulatedRawText, combinedSegmentText);
-          if (onOriginalText) {
-            onOriginalText(combinedRawText);
-          }
-          if (onStatus) {
-            onStatus(buildSegmentStatus(window.segmentIndex, windows.length, `${countTranscriptWords(combinedRawText)} words extracted`));
-          }
-        },
-        abortSignal,
-        (reason) => {
-          finishReason = reason;
-        }
-      );
-
-      segmentRawText = appendRawText(segmentRawText, generatedText);
-
-      if (finishReason === 'LENGTH') {
-        console.info('[TranscriptionDiag] Chunk cut off - triggering auto-continuation', {
-          segmentIndex: window.segmentIndex,
-          continuationPass,
-        });
-        continuationPass += 1;
-        continue;
+  const runWorker = async () => {
+    while (nextWindowIndex < windows.length) {
+      if (abortSignal?.aborted) {
+        throw new Error('AbortError');
       }
 
-      break;
-    }
+      const currentIndex = nextWindowIndex;
+      nextWindowIndex += 1;
+      const window = windows[currentIndex];
 
-    accumulatedRawText = appendRawText(accumulatedRawText, segmentRawText);
-    if (onOriginalText) {
-      onOriginalText(accumulatedRawText);
+      if (onStatus) {
+        onStatus(buildSegmentStatus(window.segmentIndex, windows.length, 'Preparing audio slice...'));
+      }
+
+      try {
+        const segmentResult = await transcribeSingleMediaSegment(
+          file,
+          window,
+          windows.length,
+          onStatus,
+          abortSignal
+        );
+
+        completedSegmentResults[currentIndex] = segmentResult;
+        completedSegments += 1;
+      } catch (err: any) {
+        if (err.message === 'AbortError') {
+          throw err;
+        }
+        console.error(`[Phase 1] ${getSegmentLogLabel(window)} failed exhaustively. Skipping segment to allow graceful recovery.`, err);
+        completedSegmentResults[currentIndex] = buildRawSegmentResult(window, ` [חסר תמלול למקטע ${currentIndex + 1}] `);
+        completedSegments += 1;
+      }
+
+      const contiguousMergedRawText = getContiguousMergedRawText(completedSegmentResults);
+      const mergedPrefixWordCount = countTranscriptWords(contiguousMergedRawText);
+      const contiguousCompletedSegmentCount = getContiguousCompletedSegmentCount(completedSegmentResults);
+
+      if (contiguousCompletedSegmentCount > currentIndex) {
+        console.log(`[Phase 1] Merged prefix advanced to ${mergedPrefixWordCount} words across ${contiguousCompletedSegmentCount} sequential chunks.`);
+      } else {
+        console.log(`[Phase 1] ${getSegmentLogLabel(window)} completed out of order. Merged prefix remains ${mergedPrefixWordCount} words across ${contiguousCompletedSegmentCount} sequential chunks.`);
+      }
+
+      if (onOriginalText && contiguousMergedRawText) {
+        onOriginalText(contiguousMergedRawText);
+      }
+
+      if (onStatus) {
+        onStatus(buildSegmentStatus(window.segmentIndex, windows.length, `${countTranscriptWords(contiguousMergedRawText)} words extracted`));
+      }
     }
-    if (onStatus) {
-      onStatus(buildSegmentStatus(window.segmentIndex, windows.length, `${countTranscriptWords(accumulatedRawText)} words extracted`));
-    }
+  };
+
+  await Promise.all(
+    Array.from({ length: Math.min(RAW_SEGMENT_CONCURRENCY, windows.length) }, () => runWorker())
+  );
+
+  const accumulatedRawText = mergeOrderedRawSegmentTexts(completedSegmentResults);
+
+  if (onOriginalText) {
+    onOriginalText(accumulatedRawText);
   }
 
-  return accumulatedRawText;
+  return {
+    rawText: accumulatedRawText,
+    completedSegments,
+    totalSegments: windows.length,
+    isComplete: completedSegments === windows.length,
+  };
 };
 
 const buildMetadataContext = (content: string | File, inputType: 'text' | 'file' | 'link', rawText: string) => {
@@ -454,7 +761,7 @@ async function generateContentWithRetry(
 ): Promise<string> {
   let retries = 0;
   let delay = 15000; // Start with 15 seconds for 429 errors
-  const { diagnosticLabel = model, ...requestConfig } = config || {};
+  const { diagnosticLabel = model, fallbackModels, ...requestConfig } = config || {};
 
   while (true) {
     if (abortSignal?.aborted) {
@@ -462,7 +769,9 @@ async function generateContentWithRetry(
     }
     try {
       let modelToUse = model;
-      if (retries >= 6) {
+      if (Array.isArray(fallbackModels) && fallbackModels.length > 0) {
+        modelToUse = fallbackModels[Math.min(retries, fallbackModels.length - 1)];
+      } else if (retries >= 6) {
         modelToUse = "gemini-flash-latest";
       } else if (retries >= 3) {
         modelToUse = "gemini-3.1-flash-lite-preview";
@@ -761,6 +1070,7 @@ export async function formatLesson(
   let textToProcess: string | null = null;
   let isAudioVideo = false;
   let durationStr = "";
+  let shouldCleanupTempChunks = false;
 
   if (inputType === 'text') {
     textToProcess = content as string;
@@ -816,7 +1126,18 @@ export async function formatLesson(
     );
   } else if (isAudioVideo) {
     if (onStatus) onStatus("מחלץ טקסט גולמי מהקובץ בסגמנטים חופפים (שלב 1 מתוך 2)...");
-    textToProcess = await transcribeRawMediaSegments(content as File, onOriginalText, onStatus, abortSignal);
+    const rawExtraction = await transcribeRawMediaSegments(content as File, onOriginalText, onStatus, abortSignal);
+    if (!rawExtraction.isComplete) {
+      reportTranscriptionRuntimeError(
+        'RAW_EXTRACTION_INCOMPLETE',
+        `Phase 1 incomplete: only ${rawExtraction.completedSegments} of ${rawExtraction.totalSegments} media segments were processed.`,
+        rawExtraction
+      );
+      throw new Error(`Phase 1 incomplete: only ${rawExtraction.completedSegments} of ${rawExtraction.totalSegments} media segments were processed.`);
+    }
+    shouldCleanupTempChunks = true;
+    textToProcess = rawExtraction.rawText;
+    if (onStatus) onStatus('שלב 1 הושלם. מתחיל שלב 2...');
   }
 
   if (textToProcess !== null) {
@@ -938,7 +1259,11 @@ export async function formatLesson(
       }
     }
     
-    return header + results.filter(Boolean).join("\n");
+    const finalFormattedText = header + results.filter(Boolean).join("\n");
+    if (shouldCleanupTempChunks) {
+      await cleanupTempChunks();
+    }
+    return finalFormattedText;
   }
 
   return "";

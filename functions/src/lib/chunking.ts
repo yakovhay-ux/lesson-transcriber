@@ -103,21 +103,26 @@ export const buildChunkWindows = (durationSec: number): ChunkWindow[] => {
   const windows: ChunkWindow[] = [];
   let startSec = 0;
   let chunkIndex = 0;
+  const EPSILON = 0.05;
 
-  while (startSec < durationSec) {
+  while (startSec < durationSec - EPSILON) {
     const endSec = Math.min(startSec + chunkDurationSec, durationSec);
     const actualDurationSec = Math.max(endSec - startSec, 0);
+
+    if (actualDurationSec <= EPSILON) {
+      break;
+    }
 
     windows.push({
       chunkIndex,
       startSec,
       endSec,
       durationSec: actualDurationSec,
-      overlapLeadSec: chunkIndex === 0 ? 0 : overlapSec,
-      overlapTailSec: endSec < durationSec ? Math.min(overlapSec, actualDurationSec) : 0,
+      overlapLeadSec: chunkIndex === 0 ? 0 : Math.min(overlapSec, actualDurationSec),
+      overlapTailSec: endSec < durationSec - EPSILON ? Math.min(overlapSec, actualDurationSec) : 0,
     });
 
-    if (endSec >= durationSec) {
+    if (endSec >= durationSec - EPSILON) {
       break;
     }
 

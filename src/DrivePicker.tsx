@@ -1,0 +1,128 @@
+import React, { useState, useEffect } from 'react';
+
+const CLIENT_ID = '331818167389-r41dcknve6r3vok3m5d7q8gns8ndv9hp.apps.googleusercontent.com'; // User can replace later if needed
+const APP_ID = '331818167389';
+const SCOPES = 'https://www.googleapis.com/auth/drive.readonly';
+
+interface DrivePickerProps {
+  onFileSelected: (fileUrl: string, fileName: string, fileType: string, token: string) => void;
+  disabled?: boolean;
+}
+
+export const DrivePicker: React.FC<DrivePickerProps> = ({ onFileSelected, disabled }) => {
+  const [pickerApiLoaded, setPickerApiLoaded] = useState(false);
+  const [tokenClient, setTokenClient] = useState<any>(null);
+
+  useEffect(() => {
+    // Load the Google Picker API
+    const loadGapi = () => {
+      if (window.gapi) {
+        window.gapi.load('picker', () => setPickerApiLoaded(true));
+      } else {
+        const script = document.createElement('script');
+        script.src = 'https://apis.google.com/js/api.js';
+        script.onload = () => {
+          window.gapi.load('picker', () => setPickerApiLoaded(true));
+        };
+        document.body.appendChild(script);
+      }
+    };
+
+    // Load Google Identity Services (GSI)
+    const loadGsi = () => {
+      const initClient = () => {
+        const client = window.google.accounts.oauth2.initTokenClient({
+          client_id: CLIENT_ID,
+          scope: SCOPES,
+          callback: (response: any) => {
+            if (response.error !== undefined) {
+              console.error('GSI Error:', response.error);
+              return;
+            }
+            createPicker(response.access_token);
+          },
+        });
+        setTokenClient(client);
+      };
+
+      if (window.google?.accounts?.oauth2) {
+        initClient();
+      } else {
+        const script = document.createElement('script');
+        script.src = 'https://accounts.google.com/gsi/client';
+        script.onload = () => initClient();
+        document.body.appendChild(script);
+      }
+    };
+
+    loadGapi();
+    loadGsi();
+  }, []);
+
+  const handleOpenPicker = () => {
+    if (!tokenClient) return;
+    // Request an access token; this will prompt the user to choose account if needed
+    tokenClient.requestAccessToken({ prompt: '' });
+  };
+
+  const createPicker = (accessToken: string) => {
+    if (!pickerApiLoaded) return;
+
+    // ViewId.DOCS allows all files to be shown without filtering by mimeType
+    const view = new window.google.picker.DocsView(window.google.picker.ViewId.DOCS)
+      .setIncludeFolders(true);
+
+    const picker = new window.google.picker.PickerBuilder()
+      .addView(view)
+      .setOAuthToken(accessToken)
+      .setAppId(APP_ID)
+      .setCallback((data: any) => pickerCallback(data, accessToken))
+      .build();
+
+    picker.setVisible(true);
+  };
+
+  const pickerCallback = (data: any, accessToken: string) => {
+    if (data.action === window.google.picker.Action.PICKED) {
+      const document = data[window.google.picker.Response.DOCUMENTS][0];
+      const fileId = document[window.google.picker.Document.ID];
+      const fileName = document[window.google.picker.Document.NAME];
+      const mimeType = document[window.google.picker.Document.MIME_TYPE];
+      
+      const fileUrl = `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`;
+      
+      onFileSelected(fileUrl, fileName, mimeType || 'application/octet-stream', accessToken);
+    }
+  };
+
+  const handleDriveClick = (e: React.MouseEvent) => {
+    e.preventDefault();
+    handleOpenPicker();
+  };
+
+  return (
+    <button
+      onClick={handleDriveClick}
+      disabled={disabled || !pickerApiLoaded || !tokenClient}
+      className={`px-4 py-3 rounded-xl font-medium transition-all shadow-md shadow-emerald-500/20 text-white w-full
+        ${disabled || !pickerApiLoaded || !tokenClient
+          ? 'bg-emerald-300 cursor-not-allowed opacity-70'
+          : 'bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-400 hover:to-teal-500 hover:shadow-lg hover:-translate-y-0.5 active:translate-y-0'
+        }
+      `}
+      style={{
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        gap: '0.5rem',
+      }}
+    >
+      <svg viewBox="0 0 24 24" width="20" height="20" stroke="currentColor" strokeWidth="2" fill="none" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M21.1 12.7 13 20.8l-7.1-7.1"></path>
+        <path d="m14 14-8.8-8.8"></path>
+        <path d="M10 2 2 10l8 8"></path>
+      </svg>
+      {pickerApiLoaded ? 'Drive בחר מ-' : 'טוען Drive...'}
+    </button>
+  );
+};
