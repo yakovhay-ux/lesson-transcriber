@@ -150,7 +150,11 @@ async function generateContentWithRetry(
           throw new Error("המערכת בעומס כרגע (Rate Limit / High Demand). אנא נסה שוב מאוחר יותר.");
         }
         retries++;
-        if (onStatus) onStatus(`תקלה זמנית מול שרת התמלול. ממתין ${Math.round(delay / 1000)} שניות וממשיך (ניסיון ${retries}/${maxRetries})...`);
+        if (onStatus) {
+          const attempt = retries;
+          const MAX_RETRIES = maxRetries;
+          onStatus(`תקלה זמנית מול שרת התמלול. ממתין ${delay / 1000} שניות (ניסיון ${attempt} מתוך ${MAX_RETRIES}). שגיאה: ${errorMsg}`);
+        }
         await sleep(delay);
         delay += 10000; // Add 10 seconds each retry
       } else if (errorMsg.includes("SAFETY") || errorMsg.includes("blocked") || errorMsg.includes("candidate")) {

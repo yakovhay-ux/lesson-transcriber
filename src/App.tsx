@@ -67,10 +67,11 @@ interface ShareModalProps {
   items: TranscriptionItem[];
 }
 
-const APP_VERSION = '5.21';
+const APP_VERSION = '5.22';
 const HISTORY_STORAGE_KEY = 'transcriptionHistory';
 const API_KEY_STORAGE_KEY = 'gemini_api_key';
 const FOLDER_ORDER_STORAGE_KEY = 'customFolderOrder';
+const INTERRUPTED_PROCESSING_ERROR = 'העיבוד הופסק באמצע';
 
 const countWords = (text: string): number => text.trim() ? text.trim().split(/\s+/u).filter(Boolean).length : 0;
 
@@ -138,11 +139,19 @@ const sanitizeFirestorePayload = (value: Record<string, unknown>): Record<string
   );
 };
 
-const normalizeImportedHistoryItem = (item: Record<string, unknown>): TranscriptionItem => {
+const getItemTimestamp = (item: Pick<TranscriptionItem, 'updatedAt' | 'date'> | Record<string, unknown>) => {
+  return toFiniteNumber(item.updatedAt) ?? toFiniteNumber(item.date) ?? 0;
+};
+
+const normalizeHistoryItemRecord = (
+  item: Record<string, unknown>,
+  options: { treatProcessingAsError: boolean }
+): TranscriptionItem => {
   const resultText = typeof item.resultText === 'string' ? item.resultText : '';
   const originalText = typeof item.originalText === 'string' ? item.originalText : undefined;
   const rawContent = typeof item.rawContent === 'string' ? item.rawContent : undefined;
   const importedStatus = isTranscriptionStatus(item.status) ? item.status : resultText ? 'completed' : 'idle';
+  const status = options.treatProcessingAsError && importedStatus === 'processing' ? 'error' : importedStatus;
   const wordCount = Math.max(
     toFiniteNumber(item.resultWordCount) ?? 0,
     toFiniteNumber(item.approximateWordCount) ?? 0,
@@ -163,10 +172,12 @@ const normalizeImportedHistoryItem = (item: Record<string, unknown>): Transcript
     approximateWordCount: toFiniteNumber(item.approximateWordCount) ?? undefined,
     resultWordCount: wordCount,
     elapsedTime: toFiniteNumber(item.elapsedTime) ?? 0,
-    status: importedStatus === 'processing' ? 'error' : importedStatus,
-    statusMsg: typeof item.statusMsg === 'string' ? item.statusMsg : null,
+    status,
+    statusMsg: typeof item.statusMsg === 'string' && status === 'processing' ? item.statusMsg : null,
     resultText,
-    error: importedStatus === 'processing' ? 'העיבוד הופסק באמצע' : typeof item.error === 'string' ? item.error : undefined,
+    error: status === 'error'
+      ? (typeof item.error === 'string' && item.error.trim() ? item.error : importedStatus === 'processing' ? INTERRUPTED_PROCESSING_ERROR : undefined)
+      : undefined,
     isExpanded: typeof item.isExpanded === 'boolean' ? item.isExpanded : false,
     rawContent,
     originalText,
@@ -178,6 +189,50 @@ const normalizeImportedHistoryItem = (item: Record<string, unknown>): Transcript
     lessonSpeaker: typeof item.lessonSpeaker === 'string' ? item.lessonSpeaker : undefined,
     lessonTopic: typeof item.lessonTopic === 'string' ? item.lessonTopic : undefined,
   };
+};
+
+const readCachedHistory = (): TranscriptionItem[] => {
+  return parseLocalStorageJSON<Record<string, unknown>[]>(HISTORY_STORAGE_KEY, []).map((item) =>
+    normalizeHistoryItemRecord(item, { treatProcessingAsError: true })
+  );
+};
+
+const normalizeFirestoreHistoryItem = (item: Record<string, unknown>, id: string): TranscriptionItem => {
+  return normalizeHistoryItemRecord({ ...item, id }, { treatProcessingAsError: false });
+};
+
+const shouldPushLocalItemToCloud = (localItem: TranscriptionItem, cloudItem?: Record<string, unknown>) => {
+  if (!cloudItem) {
+    return true;
+  }
+
+  const cloudStatus = isTranscriptionStatus(cloudItem.status) ? cloudItem.status : undefined;
+  const localTimestamp = getItemTimestamp(localItem);
+  const cloudTimestamp = getItemTimestamp(cloudItem);
+  const localWordCount = localItem.resultWordCount || 0;
+  const cloudWordCount = toFiniteNumber(cloudItem.resultWordCount) ?? 0;
+
+  if (localItem.error === INTERRUPTED_PROCESSING_ERROR && cloudStatus === 'processing') {
+    return true;
+  }
+
+  if (localItem.status === 'completed' && cloudStatus !== 'completed') {
+    return true;
+  }
+
+  if (localItem.status === cloudStatus && localWordCount > cloudWordCount) {
+    return true;
+  }
+
+  if (localItem.status === cloudStatus && localWordCount === cloudWordCount && localTimestamp > cloudTimestamp) {
+    return true;
+  }
+
+  return false;
+};
+
+const normalizeImportedHistoryItem = (item: Record<string, unknown>): TranscriptionItem => {
+  return normalizeHistoryItemRecord(item, { treatProcessingAsError: true });
 };
 
 const ShareModal: React.FC<ShareModalProps> = ({ isOpen, onClose, items }) => {
@@ -545,24 +600,7 @@ export default function App() {
   const [speakerNames, setSpeakerNames] = useState<string[]>(['', '', '']);
   const abortControllers = useRef<Record<string, AbortController>>({});
   const activeTimers = useRef<Record<string, ReturnType<typeof setInterval>>>({});
-  const [history, setHistory] = useState<TranscriptionItem[]>(() => {
-    const saved = getLocalStorageItem(HISTORY_STORAGE_KEY);
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved);
-        return parsed.map((item: any) => ({ 
-          ...item, 
-          isExpanded: false, 
-          status: item.status === 'processing' ? 'error' : item.status,
-          error: item.status === 'processing' ? 'העיבוד הופסק באמצע' : item.error,
-          folder: item.folder || 'ראשי'
-        }));
-      } catch (e) {
-        console.error("Failed to parse history", e);
-      }
-    }
-    return [];
-  });
+  const [history, setHistory] = useState<TranscriptionItem[]>(() => readCachedHistory());
   // Load files from IndexedDB on mount
   useEffect(() => {
     const loadFiles = async () => {
@@ -686,7 +724,9 @@ export default function App() {
     const handleStorageChange = (event: StorageEvent) => {
       if (event.key === 'transcriptionHistory' && event.newValue) {
         try {
-          const updatedHistory = JSON.parse(event.newValue);
+          const updatedHistory = (JSON.parse(event.newValue) as Record<string, unknown>[]).map((item) =>
+            normalizeHistoryItemRecord(item, { treatProcessingAsError: true })
+          );
           setHistory(updatedHistory);
           console.log('History synced from another tab/window');
         } catch (e) {
@@ -739,12 +779,12 @@ export default function App() {
       // 1. Merge local data to Firestore on first login
       const mergeLocalData = async () => {
         try {
-          const localHistory = parseLocalStorageJSON<TranscriptionItem[]>(HISTORY_STORAGE_KEY, []);
+          const localHistory = readCachedHistory();
           
           if (localHistory.length > 0) {
             // Get current cloud data once to compare
             const cloudDocs = await getDocs(query(collection(db, "transcriptions"), where("uid", "==", user.uid)));
-            const cloudItemsMap = new Map();
+            const cloudItemsMap = new Map<string, Record<string, unknown>>();
             cloudDocs.forEach(doc => cloudItemsMap.set(doc.id, doc.data()));
 
             const batch = writeBatch(db);
@@ -752,26 +792,9 @@ export default function App() {
 
             for (const localItem of localHistory) {
               const cloudItem = cloudItemsMap.get(localItem.id);
-              let pushToCloud = false;
-
-              if (!cloudItem) {
-                // Not in cloud at all -> push
-                pushToCloud = true;
-              } else {
-                // Conflict resolution
-                const localIsBetter = 
-                  (localItem.status === 'completed' && cloudItem.status !== 'completed') ||
-                  (localItem.status === cloudItem.status && (localItem.resultWordCount || 0) > (cloudItem.resultWordCount || 0)) ||
-                  (localItem.status === cloudItem.status && (localItem.resultWordCount || 0) === (cloudItem.resultWordCount || 0) && (localItem.date || 0) > (cloudItem.date || 0));
-                
-                if (localIsBetter) {
-                  pushToCloud = true;
-                }
-              }
-
-              if (pushToCloud) {
+              if (shouldPushLocalItemToCloud(localItem, cloudItem)) {
                 const docRef = doc(db, "transcriptions", localItem.id);
-                batch.set(docRef, { ...localItem, uid: user.uid }, { merge: true });
+                batch.set(docRef, sanitizeFirestorePayload({ ...localItem, uid: user.uid, updatedAt: getItemTimestamp(localItem) || Date.now() }), { merge: true });
                 itemsPushed++;
               }
             }
@@ -832,30 +855,13 @@ export default function App() {
           (snapshot) => {
             retryCount = 0; // Reset on successful connection
             setHistory(prev => {
-              const cloudItems = snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id } as TranscriptionItem));
+              const cloudItems = snapshot.docs.map((cloudDoc) => normalizeFirestoreHistoryItem(cloudDoc.data(), cloudDoc.id));
+              const cloudIds = new Set(cloudItems.map((item) => item.id));
               
-              // Merge with local state to preserve rawFile and isExpanded
+              // Firestore is authoritative for synced records; keep only local UI-only fields.
               const merged = cloudItems.map(cloudItem => {
                 const localItem = prev.find(item => item.id === cloudItem.id);
                 if (localItem) {
-                  // If local item is processing, keep its progress/status unless cloud item is completed
-                  const isLocalProcessing = localItem.status === 'processing';
-                  const isCloudCompleted = cloudItem.status === 'completed' || cloudItem.status === 'error';
-                  
-                  if (isLocalProcessing && !isCloudCompleted) {
-                    return {
-                      ...cloudItem,
-                      status: localItem.status,
-                      statusMsg: localItem.statusMsg,
-                      elapsedTime: localItem.elapsedTime,
-                      resultText: localItem.resultText || cloudItem.resultText,
-                      resultWordCount: localItem.resultWordCount || cloudItem.resultWordCount,
-                      processedChunks: localItem.processedChunks || cloudItem.processedChunks,
-                      rawFile: localItem.rawFile || cloudItem.rawFile,
-                      isExpanded: localItem.isExpanded ?? cloudItem.isExpanded,
-                    };
-                  }
-
                   return {
                     ...cloudItem,
                     rawFile: localItem.rawFile || cloudItem.rawFile,
@@ -865,8 +871,7 @@ export default function App() {
                 return cloudItem;
               });
 
-              // Keep local-only items that haven't been synced yet (no uid)
-              const localOnly = prev.filter(localItem => !cloudItems.find(cloudItem => cloudItem.id === localItem.id));
+              const localOnly = prev.filter((localItem) => !cloudIds.has(localItem.id));
               return [...merged, ...localOnly].sort((a, b) => b.date - a.date);
             });
             setIsSyncing(false);
@@ -897,31 +902,29 @@ export default function App() {
       return () => unsubscribe();
     } else {
       // Load from local storage when logged out
-      const saved = getLocalStorageItem(HISTORY_STORAGE_KEY);
-      if (saved) {
-        try {
-          setHistory(JSON.parse(saved));
-        } catch (e) {
-          setHistory([]);
-        }
-      }
+      setHistory(readCachedHistory());
     }
   }, [user, isAuthReady]);
 
   // Save to Firestore or LocalStorage
   const saveItem = async (item: TranscriptionItem) => {
+    const itemToSave: TranscriptionItem = {
+      ...item,
+      updatedAt: item.updatedAt ?? item.date ?? Date.now(),
+    };
+
     // Always update local state for immediate feedback
     setHistory(prev => {
-      const exists = prev.find(i => i.id === item.id);
+      const exists = prev.find(i => i.id === itemToSave.id);
       if (exists) {
-        return prev.map(i => i.id === item.id ? item : i);
+        return prev.map(i => i.id === itemToSave.id ? itemToSave : i);
       }
-      return [item, ...prev];
+      return [itemToSave, ...prev];
     });
     
     if (user) {
       try {
-        await setDoc(doc(db, "transcriptions", item.id), sanitizeFirestorePayload({ ...item, uid: user.uid }));
+        await setDoc(doc(db, "transcriptions", itemToSave.id), sanitizeFirestorePayload({ ...itemToSave, uid: user.uid }));
       } catch (error: any) {
         // If quota exceeded or network error, just use localStorage as fallback
         if (error?.code === 'failed-precondition' || error?.code === 'resource-exhausted' || error?.code === 'PERMISSION_DENIED') {
@@ -988,7 +991,7 @@ export default function App() {
     setIsSyncing(true);
     toast.info('מתחיל סנכרון...');
     try {
-      const localHistory = parseLocalStorageJSON<TranscriptionItem[]>(HISTORY_STORAGE_KEY, []);
+      const localHistory = readCachedHistory();
       
       if (!user || localHistory.length === 0) {
         toast.info('אין מה לסנכרן');
@@ -997,7 +1000,7 @@ export default function App() {
       }
 
       const cloudDocs = await getDocs(query(collection(db, "transcriptions"), where("uid", "==", user.uid)));
-      const cloudItemsMap = new Map();
+      const cloudItemsMap = new Map<string, Record<string, unknown>>();
       cloudDocs.forEach(cloudDoc => cloudItemsMap.set(cloudDoc.id, cloudDoc.data()));
 
       const batch = writeBatch(db);
@@ -1007,24 +1010,9 @@ export default function App() {
       // Push better local items to cloud
       for (const localItem of localHistory) {
         const cloudItem = cloudItemsMap.get(localItem.id);
-        let pushToCloud = false;
-
-        if (!cloudItem) {
-          pushToCloud = true;
-        } else {
-          const localIsBetter = 
-            (localItem.status === 'completed' && cloudItem.status !== 'completed') ||
-            (localItem.status === cloudItem.status && (localItem.resultWordCount || 0) > (cloudItem.resultWordCount || 0)) ||
-            (localItem.status === cloudItem.status && (localItem.resultWordCount || 0) === (cloudItem.resultWordCount || 0) && (localItem.date || 0) > (cloudItem.date || 0));
-          
-          if (localIsBetter) {
-            pushToCloud = true;
-          }
-        }
-
-        if (pushToCloud) {
+        if (shouldPushLocalItemToCloud(localItem, cloudItem)) {
           const docRef = doc(db, "transcriptions", localItem.id);
-          batch.set(docRef, { ...localItem, uid: user.uid }, { merge: true });
+          batch.set(docRef, sanitizeFirestorePayload({ ...localItem, uid: user.uid, updatedAt: getItemTimestamp(localItem) || Date.now() }), { merge: true });
           itemsPushed++;
         }
       }
@@ -1286,20 +1274,25 @@ export default function App() {
   };
 
   const updateHistoryItem = async (id: string, updates: Partial<TranscriptionItem>, skipFirestore: boolean = false) => {
-    if ('status' in updates && updates.status && updates.status !== 'processing') {
+    const updatesWithTimestamp: Partial<TranscriptionItem> = {
+      ...updates,
+      updatedAt: Date.now(),
+    };
+
+    if ('status' in updatesWithTimestamp && updatesWithTimestamp.status && updatesWithTimestamp.status !== 'processing') {
       stopElapsedTimer(id);
     }
 
     // Always update local state for immediate feedback
-    setHistory(prev => prev.map(item => item.id === id ? { ...item, ...updates } : item));
+    setHistory(prev => prev.map(item => item.id === id ? { ...item, ...updatesWithTimestamp } : item));
     if (user && !skipFirestore) {
       // Throttle frequent updates (like resultText or processedChunks) to once every 15 seconds
       const now = Date.now();
       const lastUpdate = lastFirestoreUpdate.current[id] || 0;
-      const isFrequentUpdate = 'resultText' in updates || 'processedChunks' in updates ||
-      'elapsedTime' in updates || 'statusMsg' in updates;
-      const isCriticalUpdate = 'status' in updates || 'folder' in updates ||
-      'isExpanded' in updates || 'title' in updates;
+      const isFrequentUpdate = 'resultText' in updatesWithTimestamp || 'processedChunks' in updatesWithTimestamp ||
+      'elapsedTime' in updatesWithTimestamp || 'statusMsg' in updatesWithTimestamp;
+      const isCriticalUpdate = 'status' in updatesWithTimestamp || 'folder' in updatesWithTimestamp ||
+      'isExpanded' in updatesWithTimestamp || 'title' in updatesWithTimestamp;
 
       if (isFrequentUpdate && !isCriticalUpdate && now - lastUpdate < 15000) {
         return;
@@ -1309,7 +1302,7 @@ export default function App() {
 
       try {
         // Use updateDoc for partial updates to avoid stale state issues
-        await updateDoc(doc(db, "transcriptions", id), sanitizeFirestorePayload(updates as Record<string, unknown>));
+        await updateDoc(doc(db, "transcriptions", id), sanitizeFirestorePayload(updatesWithTimestamp as Record<string, unknown>));
       } catch (error: any) {
         // If quota exceeded or network error, just log it - local state is already updated
         if (error?.code === 'failed-precondition' || error?.code === 'resource-exhausted' || error?.code === 'PERMISSION_DENIED') {
@@ -1321,7 +1314,7 @@ export default function App() {
             if (item) {
               await setDoc(
                 doc(db, "transcriptions", id),
-                sanitizeFirestorePayload({ ...item, ...updates, uid: user.uid }),
+                sanitizeFirestorePayload({ ...item, ...updatesWithTimestamp, uid: user.uid }),
                 { merge: true }
               );
             }
@@ -2080,7 +2073,7 @@ export default function App() {
             </div>
             <div className="flex min-w-0 flex-col items-end text-right">
               <h1 className="whitespace-nowrap text-xl md:text-4xl font-semibold tracking-tight leading-none text-slate-900" dir="rtl">
-                מסדר התמלולים <span className="text-blue-600">החכם</span>
+                מסדר התמלולים <span className="text-blue-600">החכם v{APP_VERSION}</span>
               </h1>
               <span className="mt-1 w-fit text-[10px] md:text-xs bg-blue-100 text-blue-800 px-2.5 py-0.5 rounded-full font-medium">גרסה {APP_VERSION}</span>
             </div>

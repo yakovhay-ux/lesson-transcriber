@@ -14,9 +14,11 @@ export default defineConfig(({mode}) => {
       react(), 
       tailwindcss(),
       VitePWA({
+        filename: 'sw.js',
         registerType: 'autoUpdate',
         workbox: {
           maximumFileSizeToCacheInBytes: 3 * 1024 * 1024,
+          inlineWorkboxRuntime: true,
         },
         includeAssets: ['icon.svg', 'icon-192.png', 'icon-512.png'],
         manifest: {
