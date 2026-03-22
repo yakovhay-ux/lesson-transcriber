@@ -1,0 +1,40 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isAcceptedSourceType() {
+      return request.resource.contentType.matches('audio/.*') ||
+             request.resource.contentType.matches('video/.*') ||
+             request.resource.contentType == 'application/octet-stream';
+    }
+
+    match /uploads/{userId}/{jobId}/original/{fileName} {
+      allow read: if isOwner(userId);
+      allow create: if isOwner(userId) &&
+                    request.resource.size <= 524288000 &&
+                    isAcceptedSourceType();
+      allow update, delete: if isOwner(userId);
+    }
+
+    match /uploads/{userId}/{jobId}/results/{fileName} {
+      allow read: if isOwner(userId);
+      allow write: if false;
+    }
+
+    match /uploads/{userId}/{jobId}/artifacts/{fileName} {
+      allow read: if isOwner(userId);
+      allow write: if false;
+    }
+
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

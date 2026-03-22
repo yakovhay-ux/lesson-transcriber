@@ -1,0 +1,62 @@
+{
+  "entities": {
+    "Transcription": {
+      "title": "Transcription",
+      "description": "A transcription result with metadata",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "uid": { "type": "string", "description": "Owner's user ID" },
+        "date": { "type": "number" },
+        "title": { "type": "string" },
+        "inputType": { "type": "string", "enum": ["text", "file", "link"] },
+        "transcriptionType": { "type": "string", "enum": ["lesson", "conversation", "song", "story"] },
+        "originalWordCount": { "type": "number" },
+        "approximateWordCount": { "type": "number" },
+        "resultWordCount": { "type": "number" },
+        "elapsedTime": { "type": "number" },
+        "status": { "type": "string", "enum": ["idle", "processing", "completed", "error"] },
+        "statusMsg": { "type": "string" },
+        "resultText": { "type": "string" },
+        "error": { "type": "string" },
+        "isExpanded": { "type": "boolean" },
+        "rawContent": { "type": "string" },
+        "originalText": { "type": "string" },
+        "processedChunks": { "type": "array", "items": { "type": "string" } },
+        "folder": { "type": "string" },
+        "speakerNames": { "type": "array", "items": { "type": "string" } }
+      },
+      "required": ["id", "uid", "date", "title", "status", "resultText"]
+    },
+    "Folder": {
+      "title": "Folder",
+      "description": "A folder for organizing transcriptions",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "uid": { "type": "string", "description": "Owner's user ID" },
+        "name": { "type": "string" }
+      },
+      "required": ["id", "uid", "name"]
+    }
+  },
+  "firestore": {
+    "/transcriptions/{transcriptionId}": {
+      "schema": "Transcription",
+      "description": "Collection of transcriptions"
+    },
+    "/folders/{folderId}": {
+      "schema": "Folder",
+      "description": "Collection of folders"
+    },
+    "/users/{userId}": {
+      "schema": {
+        "type": "object",
+        "properties": {
+          "customFolderOrder": { "type": "array", "items": { "type": "string" } }
+        }
+      },
+      "description": "User settings and metadata"
+    }
+  }
+}

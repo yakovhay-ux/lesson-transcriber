@@ -1,0 +1,3919 @@
+import React, { useState, useRef, useEffect } from "react";
+import { FileAudio, FileText, Loader2, Upload, CheckCircle2, Clock, Link as LinkIcon, Trash2, ChevronDown, ChevronUp, History, RefreshCw, Key, Play, GripVertical, ArrowUpDown, Download, Check, Columns, Music, Video, Copy, Undo2, BookOpen, Users, Sparkles, Edit2, MoreVertical, Share2, MessageCircle, Mail, Printer, Bug, X, Settings, AlertTriangle, Lightbulb } from "lucide-react";
+import { Toaster, toast } from 'sonner';
+import { formatLesson, continueTranscription, setApiKey } from "./services/geminiService";
+import { exportToWord, exportToTxt, exportToPdf, shareToWhatsApp, shareToEmail, shareViaWebShare, ExportItem } from "./utils/exportUtils";
+import { buildHistoryBackupFile, mergeHistoryCollections, parseHistoryBackupFile, stripNonBackupFields } from "./utils/historyBackup";
+import { clearLocalStorage, getLocalStorageItem, parseLocalStorageJSON, setLocalStorageItem } from "./utils/storage";
+import { set as idbSet, get as idbGet, del as idbDel } from 'idb-keyval';
+import { auth, db, loginWithGoogle, logout as firebaseLogout, handleFirestoreError, OperationType } from "./firebase";
+import { onAuthStateChanged, User } from "firebase/auth";
+import { collection, query, where, onSnapshot, doc, setDoc, deleteDoc, writeBatch, getDocs, getDoc, updateDoc } from "firebase/firestore";
+import { motion, AnimatePresence } from "motion/react";
+
+declare global {
+  interface Window {
+    aistudio?: {
+      hasSelectedApiKey: () => Promise<boolean>;
+      openSelectKey: () => Promise<void>;
+    };
+    __appRuntimeErrorListenersRegistered?: boolean;
+  }
+}
+
+type InputType = 'text' | 'file';
+type TranscriptionType = 'lesson' | 'conversation' | 'song' | 'story' | 'custom';
+
+interface TranscriptionItem {
+  id: string;
+  date: number;
+  updatedAt?: number;
+  title: string;
+  inputType: InputType;
+  transcriptionType?: TranscriptionType;
+  originalWordCount: number | null;
+  approximateWordCount?: number;
+  resultWordCount: number;
+  elapsedTime: number;
+  status: 'idle' | 'processing' | 'completed' | 'error';
+  statusMsg: string | null;
+  resultText: string;
+  error?: string;
+  isExpanded: boolean;
+  rawContent?: string;
+  originalText?: string;
+  rawFile?: File;
+  processedChunks?: string[];
+  totalChunks?: number;
+  folder?: string;
+  speakerNames?: string[];
+  customPrompt?: string;
+  lessonSpeaker?: string;
+  lessonTopic?: string;
+}
+
+interface DebugLogEntry {
+  id: string;
+  type: string;
+  message: string;
+  details: string;
+  timestamp: string;
+  formatted: string;
+}
+
+interface ShareModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+  items: TranscriptionItem[];
+}
+
+const APP_VERSION = '5.21';
+const HISTORY_STORAGE_KEY = 'transcriptionHistory';
+const API_KEY_STORAGE_KEY = 'gemini_api_key';
+const FOLDER_ORDER_STORAGE_KEY = 'customFolderOrder';
+
+const countWords = (text: string): number => text.trim() ? text.trim().split(/\s+/u).filter(Boolean).length : 0;
+
+const toFiniteNumber = (value: unknown): number | null => {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value;
+  }
+
+  if (typeof value === 'string' && value.trim()) {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+
+  return null;
+};
+
+const isInputType = (value: unknown): value is InputType => value === 'text' || value === 'file';
+
+const isTranscriptionType = (value: unknown): value is TranscriptionType => {
+  return value === 'lesson' || value === 'conversation' || value === 'song' || value === 'story' || value === 'custom';
+};
+
+const isTranscriptionStatus = (value: unknown): value is TranscriptionItem['status'] => {
+  return value === 'idle' || value === 'processing' || value === 'completed' || value === 'error';
+};
+
+const getStringArray = (value: unknown): string[] | undefined => {
+  if (!Array.isArray(value)) {
+    return undefined;
+  }
+
+  const normalized = value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
+  return normalized.length > 0 ? normalized : undefined;
+};
+
+const createHistoryBackupFileName = () => {
+  const now = new Date();
+  const parts = [
+    now.getFullYear(),
+    String(now.getMonth() + 1).padStart(2, '0'),
+    String(now.getDate()).padStart(2, '0'),
+    String(now.getHours()).padStart(2, '0'),
+    String(now.getMinutes()).padStart(2, '0'),
+    String(now.getSeconds()).padStart(2, '0'),
+  ];
+
+  return `transcription-history-backup-${parts.join('-')}.json`;
+};
+
+const downloadJsonFile = (fileName: string, jsonContent: string) => {
+  const blob = new Blob([jsonContent], { type: 'application/json;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = fileName;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+};
+
+const sanitizeFirestorePayload = (value: Record<string, unknown>): Record<string, unknown> => {
+  return Object.fromEntries(
+    Object.entries(stripNonBackupFields(value)).filter(([, entryValue]) => entryValue !== undefined)
+  );
+};
+
+const normalizeImportedHistoryItem = (item: Record<string, unknown>): TranscriptionItem => {
+  const resultText = typeof item.resultText === 'string' ? item.resultText : '';
+  const originalText = typeof item.originalText === 'string' ? item.originalText : undefined;
+  const rawContent = typeof item.rawContent === 'string' ? item.rawContent : undefined;
+  const importedStatus = isTranscriptionStatus(item.status) ? item.status : resultText ? 'completed' : 'idle';
+  const wordCount = Math.max(
+    toFiniteNumber(item.resultWordCount) ?? 0,
+    toFiniteNumber(item.approximateWordCount) ?? 0,
+    toFiniteNumber(item.originalWordCount) ?? 0,
+    countWords(resultText),
+    countWords(originalText || ''),
+    countWords(rawContent || ''),
+  );
+
+  return {
+    id: typeof item.id === 'string' && item.id.trim() ? item.id.trim() : crypto.randomUUID(),
+    date: toFiniteNumber(item.date) ?? toFiniteNumber(item.updatedAt) ?? Date.now(),
+    updatedAt: toFiniteNumber(item.updatedAt) ?? toFiniteNumber(item.date) ?? Date.now(),
+    title: typeof item.title === 'string' && item.title.trim() ? item.title.trim() : 'תמלול ללא כותרת',
+    inputType: isInputType(item.inputType) ? item.inputType : 'text',
+    transcriptionType: isTranscriptionType(item.transcriptionType) ? item.transcriptionType : undefined,
+    originalWordCount: toFiniteNumber(item.originalWordCount),
+    approximateWordCount: toFiniteNumber(item.approximateWordCount) ?? undefined,
+    resultWordCount: wordCount,
+    elapsedTime: toFiniteNumber(item.elapsedTime) ?? 0,
+    status: importedStatus === 'processing' ? 'error' : importedStatus,
+    statusMsg: typeof item.statusMsg === 'string' ? item.statusMsg : null,
+    resultText,
+    error: importedStatus === 'processing' ? 'העיבוד הופסק באמצע' : typeof item.error === 'string' ? item.error : undefined,
+    isExpanded: typeof item.isExpanded === 'boolean' ? item.isExpanded : false,
+    rawContent,
+    originalText,
+    processedChunks: getStringArray(item.processedChunks),
+    totalChunks: toFiniteNumber(item.totalChunks) ?? undefined,
+    folder: typeof item.folder === 'string' && item.folder.trim() ? item.folder.trim() : 'ראשי',
+    speakerNames: getStringArray(item.speakerNames),
+    customPrompt: typeof item.customPrompt === 'string' ? item.customPrompt : undefined,
+    lessonSpeaker: typeof item.lessonSpeaker === 'string' ? item.lessonSpeaker : undefined,
+    lessonTopic: typeof item.lessonTopic === 'string' ? item.lessonTopic : undefined,
+  };
+};
+
+const ShareModal: React.FC<ShareModalProps> = ({ isOpen, onClose, items }) => {
+  if (!isOpen) return null;
+  const isBulk = items.length > 1;
+  const combinedTitle = isBulk ? 'תמלולים_מאוגדים' : items[0]?.title || 'תמלול';
+  const combinedText = items.map(item => 
+    isBulk ? `--- ${item.title} ---\n\n${item.resultText}\n\n` : item.resultText
+  ).join('');
+  const exportItems: ExportItem[] = items.map(item => ({
+    title: item.title || 'תמלול',
+    text: item.resultText || ''
+  }));
+  const handleExport = async (type: 'word' | 'pdf' | 'txt') => {
+    let success = false;
+    // For Word and TXT, download separately if 10 or fewer items
+    if (isBulk && items.length <= 10 && (type === 'word' || type === 'txt')) {
+      toast.info(`מוריד ${items.length} קבצים נפרדים...`);
+      let allSuccess = true;
+      for (const item of exportItems) {
+        let itemSuccess = false;
+        if (type === 'word') {
+          itemSuccess = await exportToWord(item.title, [item]);
+        } else if (type === 'txt') {
+          itemSuccess = exportToTxt(item.title, [item]);
+        }
+        if (!itemSuccess) allSuccess = false;
+        // Small delay to prevent browser blocking multiple downloads
+        await new Promise(resolve => setTimeout(resolve, 300));
+      }
+      success = allSuccess;
+    } else {
+      // If more than 10 items, or if it's PDF, combine them into one file
+      if (isBulk && items.length > 10 && (type === 'word' || type === 'txt')) {
+        toast.info(`סומנו יותר מ-10 פריטים. התמלולים יורדו כקובץ אחד מרוכז.`);
+      } else if (isBulk && type === 'pdf') {
+        toast.info(`התמלולים יורדו כקובץ PDF אחד מרוכז.`);
+      }
+      
+      if (type === 'word') {
+        success = await exportToWord(combinedTitle, exportItems);
+      } else if (type === 'pdf') {
+        success = exportToPdf(combinedTitle, exportItems);
+      } else if (type === 'txt') {
+        success = exportToTxt(combinedTitle, exportItems);
+      }
+    }
+    
+    if (success) {
+      toast.success(`יוצא בהצלחה כ-${type.toUpperCase()}`);
+      onClose();
+    } else {
+      toast.error('שגיאה בייצוא הקובץ');
+    }
+  };
+  const handleShare = async (type: 'whatsapp' | 'email' | 'web') => {
+    let success = false;
+    // Warn if text is too long for URL-based sharing
+    if ((type === 'whatsapp' || type === 'email') && combinedText.length > 4000) {
+      toast.warning('הטקסט ארוך מדי לשיתוף ישיר. מומלץ לשמור כקובץ ולשתף אותו.');
+    }
+
+    if (type === 'whatsapp') {
+      success = shareToWhatsApp(combinedText);
+    } else if (type === 'email') {
+      success = shareToEmail(combinedTitle, combinedText);
+    } else if (type === 'web') {
+      success = await shareViaWebShare(combinedTitle, combinedText);
+    }
+
+    if (success) {
+      toast.success('שותף בהצלחה');
+      onClose();
+    } else {
+      toast.error('שגיאה בשיתוף');
+    }
+  };
+  return (
+    <div className="fixed inset-0 bg-black/50 backdrop-blur-sm flex items-center justify-center z-50 p-4">
+      <div className="bg-white rounded-2xl p-6 w-full max-w-md shadow-2xl border border-slate-100" dir="rtl">
+        <h3 className="text-xl font-bold text-slate-800 mb-4">
+          {isBulk ? `שתף/ייצא ${items.length} פריטים` : 'שתף/ייצא תמלול'}
+        </h3>
+        
+        <div className="space-y-6">
+          <div>
+            <h4 className="text-sm font-semibold text-slate-500 mb-3">שמור כקובץ</h4>
+            <div className="grid grid-cols-3 gap-3">
+              <button onClick={() => handleExport('word')} className="flex flex-col items-center justify-center p-3 rounded-xl bg-blue-50 text-blue-600 hover:bg-blue-100 transition-colors">
+                <FileText className="w-6 h-6 mb-2" />
+                <span className="text-xs font-medium">Word</span>
+              </button>
+              <button onClick={() => handleExport('pdf')} className="flex flex-col items-center justify-center p-3 rounded-xl bg-red-50 text-red-600 hover:bg-red-100 transition-colors">
+                <FileText className="w-6 h-6 mb-2" />
+                <span className="text-xs font-medium">PDF</span>
+              </button>
+              <button onClick={() => handleExport('txt')} className="flex flex-col items-center justify-center p-3 rounded-xl bg-sky-50 text-slate-600 hover:bg-slate-100 transition-colors">
+                <FileText className="w-6 h-6 mb-2" />
+                <span className="text-xs font-medium">טקסט</span>
+              </button>
+            </div>
+          </div>
+
+          <div>
+            <h4 className="text-sm font-semibold text-slate-500 mb-3">שתף</h4>
+            <div className="grid grid-cols-3 gap-3">
+              <button onClick={() => handleShare('whatsapp')} className="flex flex-col items-center justify-center p-3 rounded-xl bg-green-50 text-green-600 hover:bg-green-100 transition-colors">
+                <MessageCircle className="w-6 h-6 mb-2" />
+                <span className="text-xs font-medium">WhatsApp</span>
+              </button>
+              <button onClick={() => handleShare('email')} className="flex flex-col items-center justify-center p-3 rounded-xl bg-yellow-50 text-yellow-600 hover:bg-yellow-100 transition-colors">
+                <Mail className="w-6 h-6 mb-2" />
+                <span className="text-xs font-medium">Email</span>
+              </button>
+              {navigator.share && (
+                <button onClick={() => handleShare('web')} className="flex flex-col items-center justify-center p-3 rounded-xl bg-purple-50 text-purple-600 hover:bg-purple-100 transition-colors">
+                  <Share2 className="w-6 h-6 mb-2" />
+                  <span className="text-xs font-medium">אחר</span>
+                </button>
+              )}
+            </div>
+            {combinedText.length > 4000 && (
+              <p className="text-xs text-amber-600 mt-3 text-center">
+                * הטקסט ארוך. ייתכן שחלק מאפשרויות השיתוף לא יעבדו כראוי. מומלץ לשמור כקובץ.
+              </p>
+            )}
+          </div>
+        </div>
+
+        <div className="mt-6 flex justify-end">
+          <button
+            onClick={onClose}
+            className="px-4 py-2 text-sm font-medium text-slate-600 hover:bg-sky-50 rounded-lg transition-colors"
+          >
+            ביטול
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+// Global error logger
+const debugLogs: string[] = [];
+const debugLogEntries: DebugLogEntry[] = [];
+const debugLogSubscribers = new Set<(entry: DebugLogEntry) => void>();
+
+const formatDebugErrorDetails = (err?: unknown) => {
+  if (!err) {
+    return '';
+  }
+
+  if (err instanceof Error) {
+    return `${err.name}: ${err.message}${err.stack ? `\n${err.stack}` : ''}`;
+  }
+
+  if (typeof err === 'object') {
+    try {
+      return JSON.stringify(err, null, 2);
+    } catch {
+      return '[Unstringifiable Object]';
+    }
+  }
+
+  return String(err);
+};
+
+const subscribeToDebugLogs = (listener: (entry: DebugLogEntry) => void) => {
+  debugLogSubscribers.add(listener);
+  return () => {
+    debugLogSubscribers.delete(listener);
+  };
+};
+
+const getLatestDebugLogEntry = () => {
+  return debugLogEntries[debugLogEntries.length - 1] ?? null;
+};
+
+const writeTextToClipboard = async (text: string) => {
+  if (navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+
+  const textArea = document.createElement('textarea');
+  textArea.value = text;
+  textArea.setAttribute('readonly', '');
+  textArea.style.position = 'fixed';
+  textArea.style.opacity = '0';
+  document.body.appendChild(textArea);
+  textArea.select();
+
+  const copied = document.execCommand('copy');
+  document.body.removeChild(textArea);
+
+  if (!copied) {
+    throw new Error('Clipboard copy failed');
+  }
+};
+
+export const reportRuntimeError = (type: string, msg: string, err?: unknown) => {
+  const timestamp = new Date().toISOString();
+  const details = formatDebugErrorDetails(err);
+  const formatted = `[${timestamp}] [${type}] ${msg}${details ? `\n${details}` : ''}`;
+  const entry: DebugLogEntry = {
+    id: `${timestamp}-${debugLogEntries.length + 1}`,
+    type,
+    message: msg,
+    details,
+    timestamp,
+    formatted,
+  };
+
+  debugLogEntries.push(entry);
+  debugLogs.push(formatted);
+
+  if (debugLogEntries.length > 100) {
+    debugLogEntries.shift();
+  }
+
+  if (debugLogs.length > 100) {
+    debugLogs.shift();
+  }
+
+  debugLogSubscribers.forEach((listener) => listener(entry));
+  return entry;
+};
+
+if (!window.__appRuntimeErrorListenersRegistered) {
+  window.__appRuntimeErrorListenersRegistered = true;
+
+  window.addEventListener('error', (event) => {
+    reportRuntimeError('ERROR', event.message || 'Unhandled browser error', event.error ?? event.message);
+  });
+
+  window.addEventListener('unhandledrejection', (event) => {
+    const reason = event.reason;
+    const message = reason instanceof Error
+      ? reason.message
+      : typeof reason === 'string'
+        ? reason
+        : 'Promise rejected';
+
+    reportRuntimeError('UNHANDLED_REJECTION', message, reason);
+  });
+}
+
+const ErrorOverlay: React.FC<{
+  entry: DebugLogEntry | null;
+  isVisible: boolean;
+  onClose: () => void;
+  onOpenLog: () => void;
+}> = ({ entry, isVisible, onClose, onOpenLog }) => {
+  if (!entry || !isVisible) {
+    return null;
+  }
+
+  const handleCopy = async () => {
+    try {
+      await writeTextToClipboard(entry.formatted);
+      toast.success('השגיאה הועתקה ללוח');
+    } catch {
+      toast.error('לא ניתן להעתיק את השגיאה כרגע');
+    }
+  };
+
+  return (
+    <div className="error-overlay" dir="rtl" role="alert" aria-live="assertive">
+      <div className="error-overlay__header">
+        <div className="error-overlay__title-wrap">
+          <AlertTriangle className="w-5 h-5" />
+          <div>
+            <p className="error-overlay__title">זוהתה שגיאה לא מטופלת בדפדפן</p>
+            <p className="error-overlay__meta">{new Date(entry.timestamp).toLocaleString('he-IL')}</p>
+          </div>
+        </div>
+        <button type="button" onClick={onClose} className="error-overlay__icon-button" aria-label="סגור תיבת שגיאה">
+          <X className="w-4 h-4" />
+        </button>
+      </div>
+      <pre className="error-overlay__message">{entry.formatted}</pre>
+      <div className="error-overlay__actions">
+        <button type="button" onClick={handleCopy} className="error-overlay__button error-overlay__button--primary">
+          <Copy className="w-4 h-4" />
+          העתק שגיאה
+        </button>
+        <button type="button" onClick={onOpenLog} className="error-overlay__button error-overlay__button--secondary">
+          <Bug className="w-4 h-4" />
+          פתח יומן מלא
+        </button>
+      </div>
+    </div>
+  );
+};
+
+const DebugLogModal: React.FC<{ isOpen: boolean; onClose: () => void }> = ({ isOpen, onClose }) => {
+  if (!isOpen) return null;
+  const handleCopy = async () => {
+    try {
+      await writeTextToClipboard(debugLogs.join('\n\n'));
+      toast.success('יומן השגיאות הועתק ללוח');
+    } catch {
+      toast.error('לא ניתן להעתיק את יומן השגיאות כרגע');
+    }
+  };
+  return (
+    <div className="fixed inset-0 bg-black/50 backdrop-blur-sm flex items-center justify-center z-50 p-4">
+      <div className="bg-white rounded-2xl p-6 w-full max-w-3xl h-[80vh] shadow-2xl border border-slate-100 flex flex-col" dir="rtl">
+        <div className="flex justify-between items-center mb-4">
+          <h3 className="text-xl font-bold text-slate-800 flex items-center gap-2">
+            <Bug className="w-5 h-5 text-red-500" />
+            יומן שגיאות (Debug Log)
+          </h3>
+          <button onClick={onClose} className="text-slate-400 hover:text-slate-600">
+            <X className="w-6 h-6" />
+          </button>
+        </div>
+        
+        <div className="flex-1 bg-sky-900 text-green-400 p-4 rounded-lg overflow-auto font-mono text-xs text-left" dir="ltr">
+          {debugLogs.length === 0 ? (
+            <span className="text-slate-500">No errors logged yet.</span>
+          ) : (
+            debugLogs.map((log, i) => (
+              <div key={i} className="mb-4 whitespace-pre-wrap border-b border-sky-800 pb-2">{log}</div>
+            ))
+          )}
+        </div>
+
+        <div className="mt-4 flex justify-between">
+          <button
+            onClick={handleCopy}
+            className="px-4 py-2 bg-blue-600 text-white text-sm font-medium rounded-lg hover:bg-blue-700 transition-colors flex items-center gap-2"
+          >
+            <Copy className="w-4 h-4" /> העתק הכל
+          </button>
+          <button
+            onClick={onClose}
+            className="px-4 py-2 text-sm font-medium text-slate-600 hover:bg-sky-50 rounded-lg transition-colors"
+          >
+            סגור
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export default function App() {
+  const [inputType, setInputType] = useState<InputType>('text');
+  const [transcriptionType, setTranscriptionType] = useState<TranscriptionType>('lesson');
+  const [inputText, setInputText] = useState("");
+  const [user, setUser] = useState<User | null>(null);
+  const [isAuthReady, setIsAuthReady] = useState(false);
+  const [isLoggingIn, setIsLoggingIn] = useState(false);
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [mainTab, setMainTab] = useState<'new' | 'history'>('new');
+  const [inputFile, setInputFile] = useState<File | null>(null);
+  const [pendingFiles, setPendingFiles] = useState<File[]>([]);
+  const [isWizardOpen, setIsWizardOpen] = useState(false);
+  const [wizardStep, setWizardStep] = useState(1);
+  const [showTipsModal, setShowTipsModal] = useState(false);
+  const [lessonSpeaker, setLessonSpeaker] = useState("");
+  const [lessonTopic, setLessonTopic] = useState("");
+  const [customPrompt, setCustomPrompt] = useState("");
+  const [speakerNames, setSpeakerNames] = useState<string[]>(['', '', '']);
+  const abortControllers = useRef<Record<string, AbortController>>({});
+  const activeTimers = useRef<Record<string, ReturnType<typeof setInterval>>>({});
+  const [history, setHistory] = useState<TranscriptionItem[]>(() => {
+    const saved = getLocalStorageItem(HISTORY_STORAGE_KEY);
+    if (saved) {
+      try {
+        const parsed = JSON.parse(saved);
+        return parsed.map((item: any) => ({ 
+          ...item, 
+          isExpanded: false, 
+          status: item.status === 'processing' ? 'error' : item.status,
+          error: item.status === 'processing' ? 'העיבוד הופסק באמצע' : item.error,
+          folder: item.folder || 'ראשי'
+        }));
+      } catch (e) {
+        console.error("Failed to parse history", e);
+      }
+    }
+    return [];
+  });
+  // Load files from IndexedDB on mount
+  useEffect(() => {
+    const loadFiles = async () => {
+      const updatedHistory = await Promise.all(history.map(async (item) => {
+        if (item.inputType === 'file' && !item.rawFile) {
+          try {
+            const file = await idbGet(`file_${item.id}`);
+            if (file) {
+              return { ...item, rawFile: file };
+            }
+          } catch (e) {
+            console.error("Failed to load file from DB", e);
+          }
+        }
+        return item;
+      }));
+      
+      // Only update if there were changes to avoid infinite loops
+      const hasChanges = updatedHistory.some((item, index) => item.rawFile !== history[index].rawFile);
+      if (hasChanges) {
+        setHistory(updatedHistory);
+      }
+    };
+    
+    if (history.length > 0) {
+      loadFiles();
+    }
+  }, []);
+  // Run once on mount
+  const [showClearConfirm, setShowClearConfirm] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const historyBackupInputRef = useRef<HTMLInputElement>(null);
+  const [isDragging, setIsDragging] = useState(false);
+  const [isExportingHistoryBackup, setIsExportingHistoryBackup] = useState(false);
+  const [isImportingHistoryBackup, setIsImportingHistoryBackup] = useState(false);
+  const [showApiKeyDialog, setShowApiKeyDialog] = useState(false);
+  const [manualApiKey, setManualApiKey] = useState("");
+  const [hasApiKey, setHasApiKey] = useState(() => {
+    return !!getLocalStorageItem(API_KEY_STORAGE_KEY);
+  });
+  
+  const [sortBy, setSortBy] = useState<'date' | 'title' | 'words' | 'type' | 'custom'>('title');
+  const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('asc');
+  const [draggedItemId, setDraggedItemId] = useState<string | null>(null);
+  const [deferredPrompt, setDeferredPrompt] = useState<any>(null);
+  const [selectedItems, setSelectedItems] = useState<Set<string>>(new Set());
+  const [approxWordCount, setApproxWordCount] = useState<string>("");
+  const [activeTab, setActiveTab] = useState<string>('ראשי');
+  const [showMoveMenu, setShowMoveMenu] = useState(false);
+  const [isCreatingTab, setIsCreatingTab] = useState(false);
+  const [newTabName, setNewTabName] = useState("");
+  const [draggedTab, setDraggedTab] = useState<string | null>(null);
+  const [showOptionalSettings, setShowOptionalSettings] = useState(false);
+  const [customFolderOrder, setCustomFolderOrder] = useState<string[]>(() => {
+    const saved = getLocalStorageItem(FOLDER_ORDER_STORAGE_KEY);
+    if (saved) {
+      try {
+        return JSON.parse(saved);
+      } catch (e) {
+        return [];
+      }
+    }
+    return [];
+  });
+  const [editingFolder, setEditingFolder] = useState<string | null>(null);
+  const [editFolderName, setEditFolderName] = useState("");
+  const [folderToDelete, setFolderToDelete] = useState<string | null>(null);
+  const [deleteFolderAction, setDeleteFolderAction] = useState<'move' | 'trash'>('move');
+  const [deleteFolderTarget, setDeleteFolderTarget] = useState<string>('ראשי');
+  const [activeFolderMenu, setActiveFolderMenu] = useState<string | null>(null);
+  const [showShareModal, setShowShareModal] = useState(false);
+  const [itemsToShare, setItemsToShare] = useState<TranscriptionItem[]>([]);
+  const [showDebugModal, setShowDebugModal] = useState(false);
+  const [latestRuntimeError, setLatestRuntimeError] = useState<DebugLogEntry | null>(() => getLatestDebugLogEntry());
+  const [showRuntimeErrorOverlay, setShowRuntimeErrorOverlay] = useState(() => getLatestDebugLogEntry() !== null);
+  const [activeMenuId, setActiveMenuId] = useState<string | null>(null);
+
+  const [rightPaneWidth, setRightPaneWidth] = useState(40);
+  const [isResizing, setIsResizing] = useState(false);
+  useEffect(() => {
+    const unsubscribe = subscribeToDebugLogs((entry) => {
+      setLatestRuntimeError(entry);
+      setShowRuntimeErrorOverlay(true);
+    });
+
+    return unsubscribe;
+  }, []);
+
+  const startResizing = React.useCallback((e: React.MouseEvent) => {
+    e.preventDefault();
+    setIsResizing(true);
+    document.body.style.userSelect = 'none';
+    document.body.style.cursor = 'col-resize';
+  }, []);
+  const stopResizing = React.useCallback(() => {
+    setIsResizing(false);
+    document.body.style.userSelect = '';
+    document.body.style.cursor = '';
+  }, []);
+  const resize = React.useCallback((e: MouseEvent) => {
+    if (isResizing) {
+      const newWidth = ((window.innerWidth - e.clientX) / window.innerWidth) * 100;
+      if (newWidth >= 20 && newWidth <= 70) {
+        setRightPaneWidth(newWidth);
+      }
+    }
+  }, [isResizing]);
+  useEffect(() => {
+    if (isResizing) {
+      window.addEventListener('mousemove', resize);
+      window.addEventListener('mouseup', stopResizing);
+    }
+    return () => {
+      window.removeEventListener('mousemove', resize);
+      window.removeEventListener('mouseup', stopResizing);
+    };
+  }, [isResizing, resize, stopResizing]);
+
+  // Listen for localStorage changes from other tabs/windows
+  useEffect(() => {
+    const handleStorageChange = (event: StorageEvent) => {
+      if (event.key === 'transcriptionHistory' && event.newValue) {
+        try {
+          const updatedHistory = JSON.parse(event.newValue);
+          setHistory(updatedHistory);
+          console.log('History synced from another tab/window');
+        } catch (e) {
+          console.error('Failed to parse synced history:', e);
+        }
+      } else if (event.key === 'customFolderOrder' && event.newValue) {
+        try {
+          const updatedFolders = JSON.parse(event.newValue);
+          setCustomFolderOrder(updatedFolders);
+          console.log('Folders synced from another tab/window');
+        } catch (e) {
+          console.error('Failed to parse synced folders:', e);
+        }
+      }
+    };
+
+    window.addEventListener('storage', handleStorageChange);
+    return () => window.removeEventListener('storage', handleStorageChange);
+  }, []);
+  useEffect(() => {
+    setLocalStorageItem(FOLDER_ORDER_STORAGE_KEY, JSON.stringify(customFolderOrder));
+  }, [customFolderOrder]);
+  useEffect(() => {
+    const handleBeforeInstallPrompt = (e: Event) => {
+      e.preventDefault();
+      setDeferredPrompt(e);
+    };
+
+    window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
+
+    return () => {
+      window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
+    };
+  }, []);
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (u) => {
+      setUser(u);
+      setIsAuthReady(true);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  // Sync with Firestore
+  useEffect(() => {
+    if (!isAuthReady) return;
+
+    if (user) {
+      setIsSyncing(true);
+      
+      // 1. Merge local data to Firestore on first login
+      const mergeLocalData = async () => {
+        try {
+          const localHistory = parseLocalStorageJSON<TranscriptionItem[]>(HISTORY_STORAGE_KEY, []);
+          
+          if (localHistory.length > 0) {
+            // Get current cloud data once to compare
+            const cloudDocs = await getDocs(query(collection(db, "transcriptions"), where("uid", "==", user.uid)));
+            const cloudItemsMap = new Map();
+            cloudDocs.forEach(doc => cloudItemsMap.set(doc.id, doc.data()));
+
+            const batch = writeBatch(db);
+            let itemsPushed = 0;
+
+            for (const localItem of localHistory) {
+              const cloudItem = cloudItemsMap.get(localItem.id);
+              let pushToCloud = false;
+
+              if (!cloudItem) {
+                // Not in cloud at all -> push
+                pushToCloud = true;
+              } else {
+                // Conflict resolution
+                const localIsBetter = 
+                  (localItem.status === 'completed' && cloudItem.status !== 'completed') ||
+                  (localItem.status === cloudItem.status && (localItem.resultWordCount || 0) > (cloudItem.resultWordCount || 0)) ||
+                  (localItem.status === cloudItem.status && (localItem.resultWordCount || 0) === (cloudItem.resultWordCount || 0) && (localItem.date || 0) > (cloudItem.date || 0));
+                
+                if (localIsBetter) {
+                  pushToCloud = true;
+                }
+              }
+
+              if (pushToCloud) {
+                const docRef = doc(db, "transcriptions", localItem.id);
+                batch.set(docRef, { ...localItem, uid: user.uid }, { merge: true });
+                itemsPushed++;
+              }
+            }
+
+            if (itemsPushed > 0) {
+              try {
+                await batch.commit();
+                toast.success(itemsPushed === localHistory.length ? 'התמלולים המקומיים סונכרנו בהצלחה לענן' : `סונכרנו ${itemsPushed} תמלולים עדכניים לענן`);
+              } catch (batchError: any) {
+                if (batchError?.code === 'failed-precondition' || batchError?.code === 'resource-exhausted') {
+                  toast.info(`${itemsPushed} תמלולים בהמתנה לעלויה לענן בעת שיהיה זמין`);
+                } else {
+                  throw batchError;
+                }
+              }
+            }
+          }
+
+          // Merge folders
+          const localFolders = parseLocalStorageJSON<string[]>(FOLDER_ORDER_STORAGE_KEY, []);
+          if (localFolders.length > 0) {
+            const docSnap = await getDoc(doc(db, "users", user.uid));
+            const cloudFolders = docSnap.exists() ? docSnap.data()?.customFolderOrder || [] : [];
+            const hasNewFolders = localFolders.some((f: string) => !cloudFolders.includes(f));
+            if (hasNewFolders) {
+              const mergedFolders = Array.from(new Set([...cloudFolders, ...localFolders]));
+              try {
+                await setDoc(doc(db, "users", user.uid), { customFolderOrder: mergedFolders }, { merge: true });
+              } catch (folderError: any) {
+                if (folderError?.code === 'failed-precondition' || folderError?.code === 'resource-exhausted') {
+                  console.warn('Folder sync queued for later');
+                } else {
+                  throw folderError;
+                }
+              }
+            }
+          }
+        } catch (error: any) {
+          if (error?.code !== 'failed-precondition' && error?.code !== 'resource-exhausted') {
+            console.error("Error merging local data:", error);
+            toast.error('שגיאה בסנכרון התמלולים');
+          }
+        } finally {
+          setIsSyncing(false);
+        }
+      };
+      
+      mergeLocalData();
+
+      // 2. Listen for changes in Firestore with retry logic
+      let retryCount = 0;
+      let retryTimeout: NodeJS.Timeout;
+      
+      const setupSync = () => {
+        const q = query(collection(db, "transcriptions"), where("uid", "==", user.uid));
+        const unsubscribe = onSnapshot(
+          q,
+          (snapshot) => {
+            retryCount = 0; // Reset on successful connection
+            setHistory(prev => {
+              const cloudItems = snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id } as TranscriptionItem));
+              
+              // Merge with local state to preserve rawFile and isExpanded
+              const merged = cloudItems.map(cloudItem => {
+                const localItem = prev.find(item => item.id === cloudItem.id);
+                if (localItem) {
+                  // If local item is processing, keep its progress/status unless cloud item is completed
+                  const isLocalProcessing = localItem.status === 'processing';
+                  const isCloudCompleted = cloudItem.status === 'completed' || cloudItem.status === 'error';
+                  
+                  if (isLocalProcessing && !isCloudCompleted) {
+                    return {
+                      ...cloudItem,
+                      status: localItem.status,
+                      statusMsg: localItem.statusMsg,
+                      elapsedTime: localItem.elapsedTime,
+                      resultText: localItem.resultText || cloudItem.resultText,
+                      resultWordCount: localItem.resultWordCount || cloudItem.resultWordCount,
+                      processedChunks: localItem.processedChunks || cloudItem.processedChunks,
+                      rawFile: localItem.rawFile || cloudItem.rawFile,
+                      isExpanded: localItem.isExpanded ?? cloudItem.isExpanded,
+                    };
+                  }
+
+                  return {
+                    ...cloudItem,
+                    rawFile: localItem.rawFile || cloudItem.rawFile,
+                    isExpanded: localItem.isExpanded ?? cloudItem.isExpanded,
+                  };
+                }
+                return cloudItem;
+              });
+
+              // Keep local-only items that haven't been synced yet (no uid)
+              const localOnly = prev.filter(localItem => !cloudItems.find(cloudItem => cloudItem.id === localItem.id));
+              return [...merged, ...localOnly].sort((a, b) => b.date - a.date);
+            });
+            setIsSyncing(false);
+          },
+          (error: any) => {
+            // Quota exceeded or other errors - don't stop syncing, try to reconnect
+            if (error?.code === 'failed-precondition' || error?.code === 'resource-exhausted') {
+              console.warn('Firestore quota exceeded or unavailable. Retrying...', error);
+              if (retryCount < 5) {
+                retryCount++;
+                const backoffMs = Math.min(1000 * Math.pow(2, retryCount), 30000); // Exponential backoff
+                retryTimeout = setTimeout(() => setupSync(), backoffMs);
+              }
+            } else {
+              console.error('Firestore sync error:', error);
+              setIsSyncing(false);
+            }
+          }
+        );
+        return () => {
+          clearTimeout(retryTimeout);
+          unsubscribe();
+        };
+      };
+      
+      const unsubscribe = setupSync();
+
+      return () => unsubscribe();
+    } else {
+      // Load from local storage when logged out
+      const saved = getLocalStorageItem(HISTORY_STORAGE_KEY);
+      if (saved) {
+        try {
+          setHistory(JSON.parse(saved));
+        } catch (e) {
+          setHistory([]);
+        }
+      }
+    }
+  }, [user, isAuthReady]);
+
+  // Save to Firestore or LocalStorage
+  const saveItem = async (item: TranscriptionItem) => {
+    // Always update local state for immediate feedback
+    setHistory(prev => {
+      const exists = prev.find(i => i.id === item.id);
+      if (exists) {
+        return prev.map(i => i.id === item.id ? item : i);
+      }
+      return [item, ...prev];
+    });
+    
+    if (user) {
+      try {
+        await setDoc(doc(db, "transcriptions", item.id), sanitizeFirestorePayload({ ...item, uid: user.uid }));
+      } catch (error: any) {
+        // If quota exceeded or network error, just use localStorage as fallback
+        if (error?.code === 'failed-precondition' || error?.code === 'resource-exhausted' || error?.code === 'PERMISSION_DENIED') {
+          console.warn('Firestore unavailable, saving to localStorage:', error?.code);
+        } else {
+          console.error('Error saving item to Firestore:', error);
+        }
+      }
+    }
+  };
+
+  const deleteItem = async (id: string) => {
+    // Always update local state
+    setHistory(prev => prev.filter(i => i.id !== id));
+    if (user) {
+      try {
+        await deleteDoc(doc(db, "transcriptions", id));
+      } catch (error: any) {
+        // If quota exceeded or network error, just log it - deletion happened locally
+        if (error?.code === 'failed-precondition' || error?.code === 'resource-exhausted' || error?.code === 'PERMISSION_DENIED') {
+          console.warn('Firestore unavailable for deletion, item deleted locally:', error?.code);
+        } else {
+          console.error('Error deleting item from Firestore:', error);
+        }
+      }
+    }
+  };
+
+  const handleLogin = async () => {
+    if (isLoggingIn) return;
+    setIsLoggingIn(true);
+    try {
+      await loginWithGoogle();
+      toast.success('התחברת בהצלחה');
+    } catch (error: any) {
+      if (error.code === 'auth/cancelled-popup-request' || error.code === 'auth/popup-closed-by-user') {
+        // Silently ignore or log to console
+        console.log('Login cancelled by user or multiple requests');
+      } else {
+        toast.error('שגיאה בהתחברות');
+      }
+    } finally {
+      setIsLoggingIn(false);
+    }
+  };
+  const handleLogout = async () => {
+    try {
+      await firebaseLogout();
+      toast.success('התנתקת בהצלחה');
+    } catch (error) {
+      toast.error('שגיאה בהתנתקות');
+    }
+  };
+  const handleInstallApp = async () => {
+    if (!deferredPrompt) return;
+    deferredPrompt.prompt();
+    const { outcome } = await deferredPrompt.userChoice;
+    if (outcome === 'accepted') {
+      setDeferredPrompt(null);
+    }
+  };
+
+  const handleManualSync = async () => {
+    setIsSyncing(true);
+    toast.info('מתחיל סנכרון...');
+    try {
+      const localHistory = parseLocalStorageJSON<TranscriptionItem[]>(HISTORY_STORAGE_KEY, []);
+      
+      if (!user || localHistory.length === 0) {
+        toast.info('אין מה לסנכרן');
+        setIsSyncing(false);
+        return;
+      }
+
+      const cloudDocs = await getDocs(query(collection(db, "transcriptions"), where("uid", "==", user.uid)));
+      const cloudItemsMap = new Map();
+      cloudDocs.forEach(cloudDoc => cloudItemsMap.set(cloudDoc.id, cloudDoc.data()));
+
+      const batch = writeBatch(db);
+      let itemsPushed = 0;
+      let itemsPulled = 0;
+
+      // Push better local items to cloud
+      for (const localItem of localHistory) {
+        const cloudItem = cloudItemsMap.get(localItem.id);
+        let pushToCloud = false;
+
+        if (!cloudItem) {
+          pushToCloud = true;
+        } else {
+          const localIsBetter = 
+            (localItem.status === 'completed' && cloudItem.status !== 'completed') ||
+            (localItem.status === cloudItem.status && (localItem.resultWordCount || 0) > (cloudItem.resultWordCount || 0)) ||
+            (localItem.status === cloudItem.status && (localItem.resultWordCount || 0) === (cloudItem.resultWordCount || 0) && (localItem.date || 0) > (cloudItem.date || 0));
+          
+          if (localIsBetter) {
+            pushToCloud = true;
+          }
+        }
+
+        if (pushToCloud) {
+          const docRef = doc(db, "transcriptions", localItem.id);
+          batch.set(docRef, { ...localItem, uid: user.uid }, { merge: true });
+          itemsPushed++;
+        }
+      }
+
+      // Pull cloud items that are not local
+      cloudDocs.forEach(cloudDoc => {
+        const isLocal = localHistory.find((item: TranscriptionItem) => item.id === cloudDoc.id);
+        if (!isLocal) {
+          itemsPulled++;
+        }
+      });
+
+      if (itemsPushed > 0) {
+        try {
+          await batch.commit();
+          toast.success(`✓ העלה ${itemsPushed} תמלול לענן`);
+        } catch (pushError: any) {
+          if (pushError?.code === 'failed-precondition' || pushError?.code === 'resource-exhausted') {
+            toast.error('Firestore זמינות מוגבלת - נסה שוב בעוד כמה דקות');
+          } else {
+            throw pushError;
+          }
+        }
+      }
+      
+      if (itemsPulled > 0) {
+        toast.success(`✓ הורד ${itemsPulled} תמלול מענן`);
+      }
+
+      if (itemsPushed === 0 && itemsPulled === 0) {
+        toast.info('כל הנתונים סנכרנים כבר ✓');
+      }
+    } catch (error: any) {
+      if (error?.code === 'failed-precondition' || error?.code === 'resource-exhausted') {
+        toast.error('Firestore זמינות מוגבלת - נסה שוב בעוד כמה דקות');
+      } else {
+        toast.error('שגיאה בסנכרון: ' + (error?.message || 'לא ידוע'));
+      }
+    } finally {
+      setIsSyncing(false);
+    }
+  };
+
+  const syncHistoryItemsToCloud = async (items: TranscriptionItem[]) => {
+    if (!user || items.length === 0) {
+      return;
+    }
+
+    const chunkSize = 400;
+
+    for (let index = 0; index < items.length; index += chunkSize) {
+      const batch = writeBatch(db);
+      const chunk = items.slice(index, index + chunkSize);
+
+      chunk.forEach((item) => {
+        const safeItem = stripNonBackupFields(item);
+        batch.set(doc(db, 'transcriptions', item.id), { ...safeItem, uid: user.uid, updatedAt: item.updatedAt ?? item.date ?? Date.now() }, { merge: true });
+      });
+
+      await batch.commit();
+    }
+  };
+
+  const handleExportHistoryBackup = async () => {
+    if (!user) {
+      toast.info('כדי להוריד גיבוי JSON מהענן צריך להתחבר לחשבון.');
+      return;
+    }
+
+    setIsExportingHistoryBackup(true);
+
+    try {
+      const cloudDocs = await getDocs(query(collection(db, 'transcriptions'), where('uid', '==', user.uid)));
+      const cloudItems = cloudDocs.docs.map((cloudDoc) => stripNonBackupFields({ ...cloudDoc.data(), id: cloudDoc.id }));
+
+      if (cloudItems.length === 0) {
+        toast.info('לא נמצאו תמלולים בענן לגיבוי.');
+        return;
+      }
+
+      const backupFile = buildHistoryBackupFile(cloudItems, 'cloud', APP_VERSION);
+      downloadJsonFile(createHistoryBackupFileName(), JSON.stringify(backupFile, null, 2));
+      toast.success(`הגיבוי ירד למחשב (${cloudItems.length} תמלולים).`);
+    } catch (error) {
+      console.error('Failed to export history backup', error);
+      toast.error('שגיאה בהורדת גיבוי JSON מהענן.');
+    } finally {
+      setIsExportingHistoryBackup(false);
+    }
+  };
+
+  const openHistoryBackupImport = () => {
+    historyBackupInputRef.current?.click();
+  };
+
+  const handleHistoryBackupImport = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    if (!file) {
+      return;
+    }
+
+    setIsImportingHistoryBackup(true);
+
+    try {
+      const rawText = await file.text();
+      const parsedItems = parseHistoryBackupFile(rawText).map(normalizeImportedHistoryItem);
+
+      if (parsedItems.length === 0) {
+        toast.info('לא נמצאו תמלולים בקובץ JSON.');
+        return;
+      }
+
+      const mergeResult = mergeHistoryCollections(history, parsedItems);
+      const changedCount = mergeResult.addedCount + mergeResult.replacedCount + mergeResult.enrichedCount;
+
+      if (changedCount === 0) {
+        toast.info('לא נמצאו תמלולים חדשים או עדכניים יותר לייבוא.');
+        return;
+      }
+
+      setHistory(mergeResult.mergedItems);
+
+      if (user) {
+        try {
+          await syncHistoryItemsToCloud(mergeResult.changedItems);
+          toast.success(`ייבוא הושלם: ${mergeResult.addedCount} נוספו, ${mergeResult.replacedCount} הוחלפו, ${mergeResult.enrichedCount} הושלמו, וסונכרנו לענן.`);
+        } catch (syncError: any) {
+          console.error('Failed to sync imported history to cloud', syncError);
+          if (syncError?.code === 'failed-precondition' || syncError?.code === 'resource-exhausted') {
+            toast.error('הייבוא נשמר מקומית, אבל הסנכרון לענן מוגבל כרגע. נסה שוב בעוד כמה דקות.');
+          } else {
+            toast.error('הייבוא נשמר מקומית, אבל הסנכרון לענן נכשל.');
+          }
+        }
+      } else {
+        toast.success(`ייבוא הושלם: ${mergeResult.addedCount} נוספו, ${mergeResult.replacedCount} הוחלפו, ${mergeResult.enrichedCount} הושלמו. הנתונים נשמרו מקומית ויסונכרנו לענן לאחר התחברות.`);
+      }
+    } catch (error) {
+      console.error('Failed to import history backup', error);
+      toast.error('קובץ JSON לא תקין או פגום.');
+    } finally {
+      event.target.value = '';
+      setIsImportingHistoryBackup(false);
+    }
+  };
+
+  useEffect(() => {
+    const checkKey = async () => {
+      // Check local storage first
+      if (getLocalStorageItem(API_KEY_STORAGE_KEY)) {
+        setHasApiKey(true);
+        return;
+      }
+      
+      // Then check AI Studio environment
+      if (window.aistudio?.hasSelectedApiKey) {
+        const hasKey = await window.aistudio.hasSelectedApiKey();
+        
+        if (hasKey) setHasApiKey(true);
+      }
+    };
+    checkKey();
+  }, []);
+  const handleConnectKey = () => {
+    console.log("Opening API Key Dialog");
+    setShowApiKeyDialog(true);
+  };
+  const saveManualApiKey = () => {
+    if (!manualApiKey.trim()) return;
+    setApiKey(manualApiKey.trim());
+    setHasApiKey(true);
+    setShowApiKeyDialog(false);
+    setManualApiKey("");
+    toast.success('מפתח ה-API נשמר');
+  };
+
+  // Save history to local storage when it changes (always, to act as local cache)
+  useEffect(() => {
+    if (isAuthReady && !isSyncing) {
+      setLocalStorageItem(HISTORY_STORAGE_KEY, JSON.stringify(history));
+    } else if (!user && isAuthReady) {
+      setLocalStorageItem(HISTORY_STORAGE_KEY, JSON.stringify(history));
+    }
+    
+    if (customFolderOrder.length > 0) {
+      setLocalStorageItem(FOLDER_ORDER_STORAGE_KEY, JSON.stringify(customFolderOrder));
+    }
+  }, [history, customFolderOrder, isSyncing, isAuthReady, user]);
+  // Sync folders to Firestore
+  const lastSyncedFolders = useRef<string[]>([]);
+  useEffect(() => {
+    if (user && isAuthReady) {
+      const syncFolders = async () => {
+        // Only sync if folders actually changed from last sync
+        if (JSON.stringify(customFolderOrder) === JSON.stringify(lastSyncedFolders.current)) {
+          return;
+        }
+
+        try {
+          await setDoc(doc(db, "users", user.uid), { customFolderOrder }, { merge: true });
+  
+          lastSyncedFolders.current = [...customFolderOrder];
+        } catch (error) {
+          console.error("Failed to sync folders", error);
+        }
+      };
+      syncFolders();
+    }
+  }, [customFolderOrder, user, isAuthReady]);
+  // Listen for folder changes in Firestore
+  useEffect(() => {
+    if (!isAuthReady) return;
+
+    if (user) {
+      const unsubscribe = onSnapshot(doc(db, "users", user.uid), (docSnap) => {
+        if (docSnap.exists()) {
+          const data = docSnap.data();
+          if (data && data.customFolderOrder) {
+            const newFolders = data.customFolderOrder as string[];
+          
+            setCustomFolderOrder(newFolders);
+            lastSyncedFolders.current = [...newFolders];
+          }
+        }
+      }, (error) => {
+        console.error("Failed to listen for folders", error);
+      });
+      return () => unsubscribe();
+    } else {
+      // Load from local storage when logged out
+      const saved = getLocalStorageItem(FOLDER_ORDER_STORAGE_KEY);
+ 
+      if (saved) {
+        try {
+          setCustomFolderOrder(JSON.parse(saved));
+        } catch (e) {
+          setCustomFolderOrder([]);
+        }
+      } else {
+        setCustomFolderOrder([]);
+      }
+    }
+  }, [user, isAuthReady]);
+  const lastFirestoreUpdate = useRef<Record<string, number>>({});
+
+  const stopElapsedTimer = (id: string) => {
+    const timer = activeTimers.current[id];
+    if (timer) {
+      clearInterval(timer);
+      delete activeTimers.current[id];
+    }
+  };
+
+  const startElapsedTimer = (id: string, getElapsedTime: () => number) => {
+    stopElapsedTimer(id);
+    activeTimers.current[id] = setInterval(() => {
+      setHistory(prev => prev.map(item => item.id === id ? { ...item, elapsedTime: getElapsedTime() } : item));
+    }, 1000);
+  };
+
+  const updateHistoryItem = async (id: string, updates: Partial<TranscriptionItem>, skipFirestore: boolean = false) => {
+    if ('status' in updates && updates.status && updates.status !== 'processing') {
+      stopElapsedTimer(id);
+    }
+
+    // Always update local state for immediate feedback
+    setHistory(prev => prev.map(item => item.id === id ? { ...item, ...updates } : item));
+    if (user && !skipFirestore) {
+      // Throttle frequent updates (like resultText or processedChunks) to once every 15 seconds
+      const now = Date.now();
+      const lastUpdate = lastFirestoreUpdate.current[id] || 0;
+      const isFrequentUpdate = 'resultText' in updates || 'processedChunks' in updates ||
+      'elapsedTime' in updates || 'statusMsg' in updates;
+      const isCriticalUpdate = 'status' in updates || 'folder' in updates ||
+      'isExpanded' in updates || 'title' in updates;
+
+      if (isFrequentUpdate && !isCriticalUpdate && now - lastUpdate < 15000) {
+        return;
+      }
+
+      lastFirestoreUpdate.current[id] = now;
+
+      try {
+        // Use updateDoc for partial updates to avoid stale state issues
+        await updateDoc(doc(db, "transcriptions", id), sanitizeFirestorePayload(updates as Record<string, unknown>));
+      } catch (error: any) {
+        // If quota exceeded or network error, just log it - local state is already updated
+        if (error?.code === 'failed-precondition' || error?.code === 'resource-exhausted' || error?.code === 'PERMISSION_DENIED') {
+          console.warn('Firestore unavailable for update, item updated locally:', error?.code);
+        } else {
+          // If updateDoc fails (e.g. document doesn't exist yet), fallback to setDoc with merge
+          try {
+            const item = history.find(i => i.id === id);
+            if (item) {
+              await setDoc(
+                doc(db, "transcriptions", id),
+                sanitizeFirestorePayload({ ...item, ...updates, uid: user.uid }),
+                { merge: true }
+              );
+            }
+          } catch (innerError: any) {
+            if (innerError?.code === 'failed-precondition' || innerError?.code === 'resource-exhausted' || innerError?.code === 'PERMISSION_DENIED') {
+              console.warn('Firestore unavailable, update saved locally:', innerError?.code);
+            } else {
+              console.error('Error updating item:', innerError);
+            }
+          }
+        }
+      }
+    }
+  };
+  const handleApiError = (err: any, id: string) => {
+    let msg = err.message || "אירעה שגיאה בעיבוד.";
+    let isApiKeyError = false;
+    const normalizedMessage = typeof msg === 'string' ? msg.toLowerCase() : '';
+    
+    try {
+      if (msg.includes('API key not valid') || msg.includes('API_KEY_INVALID')) {
+        isApiKeyError = true;
+      } else if (msg.includes('{') && msg.includes('}')) {
+        const match = msg.match(/\{.*\}/s);
+        if (match) {
+          const parsed = JSON.parse(match[0]);
+          if (parsed.error) {
+            if (parsed.error.message) {
+              msg = parsed.error.message;
+            } else if (parsed.error.status) {
+              msg = `שגיאת שרת: ${parsed.error.status} (${parsed.error.code || 'לא ידוע'})`;
+            }
+            if (msg.includes('API key not valid') || msg.includes('API_KEY_INVALID')) {
+              isApiKeyError = true;
+            }
+          }
+        }
+      }
+    } catch (e) {
+      // Ignore parsing errors
+    }
+
+    if (isApiKeyError) {
+      msg = "מפתח ה-API שהוזן אינו תקין. אנא עדכן את המפתח בהגדרות (סמל המפתח למעלה).";
+    } else if (normalizedMessage.includes('failed to fetch') || normalizedMessage.includes('fetch failed')) {
+      msg = "שגיאת רשת בזמן הפניה לשרת התמלול (Failed to fetch). בדוק אינטרנט, VPN, חוסם פרסומות או עומס זמני ונסה שוב.";
+    }
+
+    updateHistoryItem(id, { status: 'error', error: msg, statusMsg: null });
+  };
+  const handleProcess = async () => {
+    if (inputType === 'text' && !inputText.trim()) return;
+    if (inputType === 'file' && pendingFiles.length === 0) return;
+
+    if (inputType === 'text') {
+      const id = Date.now().toString();
+      const title = 'טקסט מודבק';
+      const content = inputText;
+
+      const newItem: TranscriptionItem = {
+        id,
+        date: Date.now(),
+        title,
+        inputType,
+        transcriptionType,
+        originalWordCount: inputText.trim().split(/\s+/).filter(w => w.length > 0).length,
+        approximateWordCount: approxWordCount ?
+        parseInt(approxWordCount) : undefined,
+        resultWordCount: 0,
+        elapsedTime: 0,
+        status: 'processing',
+        statusMsg: 'מתחיל עיבוד...',
+        resultText: '',
+        isExpanded: true,
+        rawContent: inputText,
+        folder: 'ראשי',
+        speakerNames: speakerNames.filter(name => name.trim() !== ''),
+        customPrompt,
+    
+        lessonSpeaker,
+        lessonTopic
+      };
+
+      saveItem(newItem);
+      toast.success("הפריט נוסף בהצלחה ומתחיל עיבוד");
+
+      setInputText("");
+      setApproxWordCount("");
+      setSpeakerNames(['', '', '']);
+      setLessonSpeaker("");
+      setLessonTopic("");
+      setCustomPrompt("");
+      setMainTab('history');
+      setIsWizardOpen(false);
+
+      const startTime = Date.now();
+      startElapsedTimer(id, () => Math.floor((Date.now() - startTime) / 1000));
+      const abortController = new AbortController();
+      abortControllers.current[id] = abortController;
+
+      try {
+        await formatLesson(
+          content,
+          inputType,
+          (text) => updateHistoryItem(id, { resultText: text, resultWordCount: text.trim().split(/\s+/).filter(w => w.length > 0).length }),
+          (statusMsg) => updateHistoryItem(id, { statusMsg }),
+          (origText) => updateHistoryItem(id, { 
+           
+            originalWordCount: origText.trim().split(/\s+/).filter(w => w.length > 0).length,
+            originalText: origText
+          }),
+          (total) => updateHistoryItem(id, { totalChunks: total }),
+          undefined,
+          (chunks) => updateHistoryItem(id, { processedChunks: chunks }),
+          approxWordCount ? parseInt(approxWordCount) : undefined,
+          abortController.signal,
+     
+          newItem.speakerNames,
+          newItem.transcriptionType,
+          newItem.customPrompt,
+          newItem.lessonSpeaker,
+          newItem.lessonTopic
+        );
+        updateHistoryItem(id, { status: 'completed', statusMsg: null });
+      } catch (err: any) {
+        if (err.name === 'AbortError' || err.message === 'AbortError') {
+          updateHistoryItem(id, { status: 'error', error: 'העיבוד הופסק על ידי המשתמש', statusMsg: null });
+        } else {
+          console.error("Error processing lesson:", err);
+          handleApiError(err, id);
+        }
+      } finally {
+        stopElapsedTimer(id);
+        delete abortControllers.current[id];
+      }
+    } else if (inputType === 'file') {
+      const newItems: TranscriptionItem[] = pendingFiles.map((file, index) => {
+        const id = Date.now().toString() + index.toString();
+        idbSet(`file_${id}`, file).catch(e => console.error("Failed to save file to DB", e));
+        return {
+          id,
+          date: Date.now(),
+          title: file.name,
+      
+          inputType: 'file',
+          transcriptionType,
+          originalWordCount: null,
+          approximateWordCount: approxWordCount ? parseInt(approxWordCount) : undefined,
+          resultWordCount: 0,
+          elapsedTime: 0,
+          status: 'idle',
+          statusMsg: 'ממתין לתחילת עיבוד...',
+          resultText: '',
+  
+          isExpanded: false,
+          rawFile: file,
+          folder: activeTab !== 'all' && activeTab !== 'processing' ? activeTab : 'ראשי',
+          speakerNames: speakerNames.filter(name => name.trim() !== ''),
+          customPrompt,
+          lessonSpeaker,
+          lessonTopic
+        };
+      
+      });
+      setHistory(prev => [...newItems, ...prev]);
+      toast.success(`${pendingFiles.length} קבצים נוספו בהצלחה`);
+      
+      setPendingFiles([]);
+      setApproxWordCount("");
+      setSpeakerNames(['', '', '']);
+      setLessonSpeaker("");
+      setLessonTopic("");
+      setCustomPrompt("");
+      setMainTab('history');
+      setIsWizardOpen(false);
+      // Start processing the newly added items
+      await Promise.all(newItems.map(item => handleProcessItem(item.id)));
+    }
+  };
+  const handleContinue = async (id: string) => {
+    const item = history.find(i => i.id === id);
+    if (!item) return;
+
+    toast.info("ממשיך תמלול...");
+
+    let content: string | File;
+    if (item.inputType === 'text') {
+      content = item.rawContent || '';
+    } else {
+      if (!item.rawFile || !item.rawFile.name) {
+        toast.error("לא ניתן לשחזר את הקובץ לאחר רענון העמוד. אנא העלה את הקובץ מחדש דרך התפריט הראשי.");
+        return;
+      }
+      content = item.rawFile;
+    }
+
+    if (!content) return;
+    updateHistoryItem(id, {
+      status: 'processing',
+      statusMsg: 'ממשיך תמלול מהנקודה שהופסקה...',
+      error: undefined,
+      isExpanded: true
+    });
+    const startTime = Date.now();
+    const initialElapsed = item.elapsedTime || 0;
+    startElapsedTimer(id, () => initialElapsed + Math.floor((Date.now() - startTime) / 1000));
+    const abortController = new AbortController();
+    abortControllers.current[id] = abortController;
+
+    try {
+      await continueTranscription(
+        content,
+        item.inputType,
+        item.resultText,
+        (text) => updateHistoryItem(id, { resultText: text, resultWordCount: text.trim().split(/\s+/).filter(w => w.length > 0).length }),
+        (statusMsg) => updateHistoryItem(id, { statusMsg }),
+        item.approximateWordCount,
+        abortController.signal,
+        item.speakerNames,
+   
+        item.transcriptionType,
+        item.customPrompt
+      );
+      updateHistoryItem(id, { status: 'completed', statusMsg: null });
+    } catch (err: any) {
+      if (err.name === 'AbortError' || err.message === 'AbortError') {
+        updateHistoryItem(id, { status: 'error', error: 'העיבוד הופסק על ידי המשתמש', statusMsg: null });
+      } else {
+        console.error("Error continuing transcription:", err);
+        handleApiError(err, id);
+      }
+    } finally {
+      stopElapsedTimer(id);
+      delete abortControllers.current[id];
+    }
+  };
+  const handleReprocessText = async (id: string) => {
+    const item = history.find(i => i.id === id);
+    if (!item || !item.originalText) return;
+
+    toast.info("מתחיל עיבוד מחדש מהטקסט...");
+
+    updateHistoryItem(id, {
+      status: 'processing',
+      statusMsg: 'מתחיל עיבוד מחדש מהטקסט...',
+      error: undefined,
+      isExpanded: true,
+      resultText: '',
+      resultWordCount: 0,
+      elapsedTime: 0,
+      processedChunks: undefined
+    });
+    const startTime = Date.now();
+    startElapsedTimer(id, () => Math.floor((Date.now() - startTime) / 1000));
+    const abortController = new AbortController();
+    abortControllers.current[id] = abortController;
+
+    try {
+      await formatLesson(
+        item.originalText,
+        'text',
+        (text) => updateHistoryItem(id, { resultText: text, resultWordCount: text.trim().split(/\s+/).filter(w => w.length > 0).length }),
+        (statusMsg) => updateHistoryItem(id, { statusMsg }),
+        undefined,
+        (total) => updateHistoryItem(id, { totalChunks: total }),
+        undefined,
+     
+        (chunks) => updateHistoryItem(id, { processedChunks: chunks }),
+        item.approximateWordCount,
+        abortController.signal,
+        item.speakerNames,
+        item.transcriptionType,
+        item.customPrompt,
+        item.lessonSpeaker,
+        item.lessonTopic
+      );
+      updateHistoryItem(id, { status: 'completed', statusMsg: null });
+    } catch (err: any) {
+      if (err.name === 'AbortError' || err.message === 'AbortError') {
+        updateHistoryItem(id, { status: 'error', error: 'העיבוד הופסק על ידי המשתמש', statusMsg: null });
+      } else {
+        console.error("Error reprocessing text:", err);
+        handleApiError(err, id);
+      }
+    } finally {
+      stopElapsedTimer(id);
+      delete abortControllers.current[id];
+    }
+  };
+  const handleProcessItem = async (id: string, forceRestart: boolean = false) => {
+    const item = history.find(i => i.id === id);
+    if (!item) return;
+
+    if (forceRestart) {
+      toast.info("מתחיל עיבוד מחדש...");
+    } else if (item.status === 'error') {
+      toast.info("מנסה שוב...");
+    }
+
+    let content: string | File;
+    if (item.inputType === 'text') {
+      content = item.rawContent ||
+      '';
+    } else {
+      if (!item.rawFile || !item.rawFile.name) {
+        toast.error("לא ניתן לשחזר את הקובץ לאחר רענון העמוד. אנא העלה את הקובץ מחדש דרך התפריט הראשי.");
+        return;
+      }
+      content = item.rawFile;
+    }
+
+    if (!content) return;
+    const isRestarting = forceRestart || item.status === 'completed';
+
+    updateHistoryItem(id, {
+      status: 'processing',
+      statusMsg: isRestarting ? 'מתחיל עיבוד מחדש...' : (item.status === 'idle' ? 'מתחיל עיבוד...' : 'ממשיך עיבוד מהנקודה שהופסקה...'),
+      error: undefined,
+      isExpanded: true,
+      ...(isRestarting ? {
+        resultText: '',
+        resultWordCount: 0,
+        elapsedTime: 0,
+        processedChunks: undefined
+   
+       } : {})
+    });
+
+    const initialElapsed = isRestarting ? 0 : (item.elapsedTime || 0);
+    const startTime = Date.now();
+    startElapsedTimer(id, () => initialElapsed + Math.floor((Date.now() - startTime) / 1000));
+    const abortController = new AbortController();
+    abortControllers.current[id] = abortController;
+
+    try {
+      await formatLesson(
+        content,
+        item.inputType,
+        (text) => updateHistoryItem(id, { resultText: text, resultWordCount: text.trim().split(/\s+/).filter(w => w.length > 0).length }),
+        (statusMsg) => updateHistoryItem(id, { statusMsg }),
+        (origText) => updateHistoryItem(id, { 
+          originalWordCount: origText.trim().split(/\s+/).filter(w => w.length > 0).length,
+        
+          originalText: origText
+        }),
+        (total) => updateHistoryItem(id, { totalChunks: total }),
+        isRestarting ? undefined : item.processedChunks,
+        (chunks) => updateHistoryItem(id, { processedChunks: chunks }),
+        item.approximateWordCount,
+        abortController.signal,
+        item.speakerNames,
+        item.transcriptionType,
+        item.customPrompt,
+        item.lessonSpeaker,
+ 
+        item.lessonTopic
+      );
+      updateHistoryItem(id, { status: 'completed', statusMsg: null });
+    } catch (err: any) {
+      if (err.name === 'AbortError' || err.message === 'AbortError') {
+        updateHistoryItem(id, { status: 'error', error: 'העיבוד הופסק על ידי המשתמש', statusMsg: null });
+      } else {
+        console.error("Error processing lesson:", err);
+        handleApiError(err, id);
+      }
+    } finally {
+      stopElapsedTimer(id);
+      delete abortControllers.current[id];
+    }
+  };
+  const handleProcessAllIdle = async () => {
+    const idleItems = history.filter(item => item.status === 'idle');
+    const validItems = idleItems.filter(item => {
+      if (item.inputType === 'file' && (!item.rawFile || !item.rawFile.name)) {
+        return false;
+      }
+      return true;
+    });
+    if (validItems.length < idleItems.length) {
+      toast.error("חלק מהקבצים חסרים (כנראה עקב רענון העמוד). אנא העלה אותם מחדש.");
+    }
+
+    if (validItems.length > 0) {
+      toast.info(`מתחיל עיבוד של ${validItems.length} פריטים...`);
+    }
+
+    // Process them concurrently
+    await Promise.all(validItems.map(item => handleProcessItem(item.id)));
+  };
+  const handleFilesAdded = (files: File[]) => {
+    setPendingFiles(files);
+    setInputType('file');
+    setIsWizardOpen(true);
+  };
+  const onDragOver = (e: React.DragEvent) => {
+    e.preventDefault();
+    setIsDragging(true);
+  };
+  const onDragLeave = (e: React.DragEvent) => {
+    e.preventDefault();
+    setIsDragging(false);
+  };
+  const onDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    setIsDragging(false);
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      handleFilesAdded(Array.from(e.dataTransfer.files));
+    }
+  };
+  const handleDragStartItem = (e: React.DragEvent, id: string) => {
+    setDraggedItemId(id);
+    // Required for Firefox
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', id);
+    }
+  };
+
+  const handleDragOverItem = (e: React.DragEvent, id: string) => {
+    e.preventDefault();
+    if (!draggedItemId || draggedItemId === id) return;
+    
+    const draggedIndex = history.findIndex(item => item.id === draggedItemId);
+    const targetIndex = history.findIndex(item => item.id === id);
+    
+    if (draggedIndex === -1 || targetIndex === -1) return;
+    const newHistory = [...history];
+    const [draggedItem] = newHistory.splice(draggedIndex, 1);
+    newHistory.splice(targetIndex, 0, draggedItem);
+    
+    setHistory(newHistory);
+    setSortBy('custom');
+  };
+  const handleDragEndItem = () => {
+    setDraggedItemId(null);
+  };
+  const allFolders = Array.from<string>(new Set(history.map(item => item.folder || 'ראשי'))).filter(f => f !== 'פח אשפה' && f !== 'ראשי');
+  allFolders.sort((a, b) => {
+    const indexA = customFolderOrder.indexOf(a);
+    const indexB = customFolderOrder.indexOf(b);
+    if (indexA !== -1 && indexB !== -1) return indexA - indexB;
+    if (indexA !== -1) return -1;
+    if (indexB !== -1) return 1;
+    return 0;
+  });
+  const filteredHistory = history.filter(item => {
+    const itemFolder = item.folder || 'ראשי';
+    if (activeTab === 'פח אשפה') return itemFolder === 'פח אשפה';
+    if (itemFolder === 'פח אשפה') return false;
+    if (activeTab === 'all') return true;
+    if (activeTab === 'processing') return item.status === 'processing';
+    return itemFolder === activeTab;
+  });
+  const sortedHistory = [...filteredHistory].sort((a, b) => {
+    if (sortBy === 'custom') return 0;
+    
+    let comparison = 0;
+    if (sortBy === 'date') {
+      comparison = a.date - b.date;
+    } else if (sortBy === 'title') {
+      comparison = a.title.localeCompare(b.title);
+    } else if (sortBy === 'words') {
+      const aWords = a.originalWordCount || 0;
+      const bWords = b.originalWordCount || 0;
+      
+      comparison = aWords - bWords;
+    } else if (sortBy === 'type') {
+      comparison = a.inputType.localeCompare(b.inputType);
+    }
+    
+    return sortOrder === 'asc' ? comparison : -comparison;
+  });
+  const handleDelete = async (id: string) => {
+    const item = history.find(i => i.id === id);
+    if (!item) return;
+    
+    if (item.folder === 'פח אשפה') {
+      abortTask(id);
+      await deleteItem(id);
+      idbDel(`file_${id}`).catch(e => console.error("Failed to delete file from DB", e));
+      toast.success("הפריט נמחק לצמיתות");
+    } else {
+      abortTask(id);
+      await updateHistoryItem(id, { folder: 'פח אשפה' });
+      toast.success("הפריט הועבר לפח האשפה");
+    }
+  };
+
+  const handleRestore = async (id: string) => {
+    await updateHistoryItem(id, { folder: 'ראשי' });
+    toast.success("הפריט שוחזר בהצלחה");
+  };
+
+  const abortTask = (id: string) => {
+    if (abortControllers.current[id]) {
+      abortControllers.current[id].abort();
+      delete abortControllers.current[id];
+    }
+    stopElapsedTimer(id);
+    // Update state immediately for feedback
+    updateHistoryItem(id, { 
+      status: 'error', 
+      statusMsg: 'העיבוד הופסק על ידי המשתמש'
+    });
+  };
+
+  const handleClearAll = async () => {
+    if (showClearConfirm) {
+      const itemsToDelete = selectedItems.size > 0 ?
+      history.filter(i => selectedItems.has(i.id)) : filteredHistory;
+      
+      if (user) {
+        const batch = writeBatch(db);
+        for (const item of itemsToDelete) {
+          if (activeTab === 'פח אשפה') {
+            batch.delete(doc(db, "transcriptions", item.id));
+          } else {
+            batch.update(doc(db, "transcriptions", item.id), { folder: 'פח אשפה' });
+          }
+        }
+        try {
+          await batch.commit();
+        } catch (error) {
+          handleFirestoreError(error, OperationType.WRITE, "bulk_operation");
+        }
+      }
+
+      if (activeTab === 'פח אשפה') {
+        for (const item of itemsToDelete) {
+          if (item.inputType === 'file') {
+            idbDel(`file_${item.id}`).catch(e => console.error("Failed to delete file from DB", e));
+          }
+        }
+        setHistory(prev => prev.filter(i => !itemsToDelete.some(it => it.id === i.id)));
+        toast.success(selectedItems.size > 0 ? "הפריטים נמחקו בהצלחה" : "פח האשפה רוקן בהצלחה");
+      } else {
+        for (const item of itemsToDelete) {
+          abortTask(item.id);
+        }
+        setHistory(prev => prev.map(item => itemsToDelete.some(it => it.id === item.id) ? { ...item, folder: 'פח אשפה' } : item));
+        toast.success("הפריטים הועברו לפח האשפה");
+      }
+      
+      setSelectedItems(new Set());
+      setShowClearConfirm(false);
+    } else {
+      setShowClearConfirm(true);
+      setTimeout(() => setShowClearConfirm(false), 3000);
+    }
+  };
+  const toggleSelection = (id: string) => {
+    const newSelected = new Set(selectedItems);
+    if (newSelected.has(id)) {
+      newSelected.delete(id);
+    } else {
+      newSelected.add(id);
+    }
+    setSelectedItems(newSelected);
+  };
+
+  const toggleSelectAll = () => {
+    if (selectedItems.size === filteredHistory.length && filteredHistory.length > 0) {
+      setSelectedItems(new Set());
+    } else {
+      setSelectedItems(new Set(filteredHistory.map(item => item.id)));
+    }
+  };
+  const toggleExpandAll = () => {
+    const allExpanded = filteredHistory.length > 0 && filteredHistory.every(item => item.isExpanded);
+    setHistory(prev => prev.map(item => {
+      if (filteredHistory.some(fItem => fItem.id === item.id)) {
+        return { ...item, isExpanded: !allExpanded };
+      }
+      return item;
+    }));
+  };
+
+  const handleMoveSelected = async (folder: string) => {
+    if (user) {
+      const batch = writeBatch(db);
+      for (const id of Array.from(selectedItems) as string[]) {
+        batch.update(doc(db, "transcriptions", id), { folder });
+      }
+      try {
+        await batch.commit();
+      } catch (error) {
+        handleFirestoreError(error, OperationType.WRITE, "bulk_move");
+      }
+    }
+    
+    setHistory(prev => prev.map(item => selectedItems.has(item.id) ? { ...item, folder } : item));
+    setSelectedItems(new Set());
+    setShowMoveMenu(false);
+  };
+
+  const handleRestoreSelected = async () => {
+    if (user) {
+      const batch = writeBatch(db);
+      for (const id of Array.from(selectedItems) as string[]) {
+        batch.update(doc(db, "transcriptions", id), { folder: 'ראשי' });
+      }
+      try {
+        await batch.commit();
+      } catch (error) {
+        handleFirestoreError(error, OperationType.WRITE, "bulk_restore");
+      }
+    }
+
+    setHistory(prev => prev.map(item => selectedItems.has(item.id) ? { ...item, folder: 'ראשי' } : item));
+    setSelectedItems(new Set());
+    toast.success("הפריטים שוחזרו בהצלחה");
+  };
+
+  const confirmCreateTab = () => {
+    if (newTabName && newTabName.trim()) {
+      handleMoveSelected(newTabName.trim());
+      if (!allFolders.includes(newTabName.trim())) {
+        setActiveTab(newTabName.trim());
+      }
+      setIsCreatingTab(false);
+      setNewTabName("");
+    }
+  };
+
+  const handleRenameFolder = async (oldName: string) => {
+    const newName = editFolderName.trim();
+    if (!newName || newName === oldName) {
+      setEditingFolder(null);
+      return;
+    }
+    
+    const itemsToUpdate = history.filter(item => item.folder === oldName);
+    for (const item of itemsToUpdate) {
+      await updateHistoryItem(item.id, { folder: newName });
+    }
+    
+    setCustomFolderOrder(prev => prev.map(f => f === oldName ? newName : f));
+    if (activeTab === oldName) setActiveTab(newName);
+    setEditingFolder(null);
+    toast.success("שם הלשונית עודכן");
+  };
+  const confirmDeleteFolder = async () => {
+    if (!folderToDelete) return;
+    const itemsToUpdate = history.filter(item => item.folder === folderToDelete);
+    for (const item of itemsToUpdate) {
+      if (deleteFolderAction === 'trash') {
+        abortTask(item.id);
+        await updateHistoryItem(item.id, { folder: 'פח אשפה' });
+      } else {
+        await updateHistoryItem(item.id, { folder: deleteFolderTarget });
+      }
+    }
+    
+    setCustomFolderOrder(prev => prev.filter(f => f !== folderToDelete));
+    if (activeTab === folderToDelete) setActiveTab('ראשי');
+    setFolderToDelete(null);
+    toast.success("הלשונית נמחקה");
+  };
+
+  const toggleExpand = (id: string) => {
+    updateHistoryItem(id, { isExpanded: !history.find(i => i.id === id)?.isExpanded });
+  };
+
+  const formatTime = (seconds: number) => {
+    const m = Math.floor(seconds / 60).toString().padStart(2, '0');
+    const s = (seconds % 60).toString().padStart(2, '0');
+    return `${m}:${s}`;
+  };
+  return (
+    <div className="app-shell min-h-screen bg-sky-50 text-slate-900 font-sans selection:bg-[#dbe4e6] selection:text-[#1d3238] p-2 md:p-4 lg:p-8">
+      <Toaster position="bottom-center" />
+      <div className="w-full mx-auto max-w-[1720px] space-y-4 md:space-y-8">
+        
+        {/* Header */}
+        <header className="app-header text-center space-y-1 md:space-y-4 relative z-10 pt-0 md:pt-4 px-4 md:px-8 pb-0 md:pb-8">
+          <div className="absolute top-0 right-0 flex flex-wrap justify-end gap-1 md:gap-2 z-20 w-full md:w-auto">
+            {user && (
+              <button 
+                onClick={handleManualSync}
+                disabled={isSyncing}
+                className="bg-green-100 text-green-700 hover:bg-green-200 disabled:opacity-50 disabled:cursor-not-allowed text-[9px] md:text-xs font-bold px-1.5 md:px-3 py-0.5 md:py-1.5 rounded flex items-center gap-1 transition-colors shadow-sm"
+                title="סנכרן ידני"
+              >
+                {isSyncing ? (
+                  <Loader2 size={10} className="md:w-[14px] md:h-[14px] animate-spin" />
+                ) : (
+                  <RefreshCw size={10} className="md:w-[14px] md:h-[14px]" />
+                )}
+                סנכרון
+              </button>
+            )}
+            <button 
+              onClick={handleConnectKey}
+              className="bg-amber-100 text-amber-700 hover:bg-amber-200 text-[9px] md:text-xs font-bold px-1.5 md:px-3 py-0.5 md:py-1.5 rounded flex items-center gap-1 transition-colors shadow-sm"
+              title="הגדר מפתח API"
+            >
+              <Key size={10} className="md:w-[14px] md:h-[14px]" /> מפתח API
+            </button>
+            {deferredPrompt && (
+              <button 
+                onClick={handleInstallApp}
+                className="bg-blue-100 text-blue-700 hover:bg-blue-200 text-[9px] md:text-xs font-bold px-1.5 md:px-3 py-0.5 md:py-1.5 rounded flex items-center gap-1 transition-colors shadow-sm"
+                title="התקן כאפליקציה על המחשב"
+              >
+                <Download size={10} className="md:w-[14px] md:h-[14px]" /> התקן אפליקציה
+              </button>
+            )}
+            
+            
+            {isAuthReady && (
+              <div className="flex items-center gap-2 mr-2">
+                {user ?
+(
+                  <div className="flex items-center gap-2">
+                    <div className="hidden md:flex flex-col items-end">
+                      <span className="text-xs font-bold text-slate-700">{user.displayName}</span>
+                      <span className="text-[10px] text-slate-500">{user.email}</span>
+                    </div>
+                    {user.photoURL ? (
+                      <img src={user.photoURL} alt={user.displayName || ''} className="w-8 h-8 rounded-full border border-slate-200" referrerPolicy="no-referrer" />
+                    ) : (
+                      <div className="w-8 h-8 rounded-full bg-blue-100 text-blue-600 flex items-center justify-center text-xs font-bold border border-blue-200">
+                        {user.displayName?.charAt(0) || 'U'}
+                      </div>
+                    )}
+                     <button
+                      onClick={handleLogout}
+                      className="p-1.5 text-slate-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-colors"
+                      title="התנתק"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                ) : (
+                   <button
+                    onClick={handleLogin}
+                    disabled={isLoggingIn}
+                    className="text-[9px] md:text-xs font-bold px-2 py-1.5 rounded bg-white text-blue-600 border border-blue-200 hover:bg-blue-50 transition-colors flex items-center gap-1 shadow-sm disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    {isLoggingIn ?
+(
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <Users className="w-3 h-3" />
+                    )}
+                     {isLoggingIn ?
+'מתחבר...' : 'התחבר'}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+          <div className="mx-auto flex w-fit max-w-full flex-row-reverse items-center justify-center gap-2 md:gap-3" dir="rtl">
+            <div className="inline-flex shrink-0 items-center justify-center w-10 h-10 md:w-14 md:h-14 rounded-xl md:rounded-[1.4rem] bg-blue-500 text-white shadow-[0_18px_44px_rgba(32,58,66,0.18)] ring-1 ring-white/70">
+               <FileText className="w-4 h-4 md:w-6 md:h-6" />
+            </div>
+            <div className="flex min-w-0 flex-col items-end text-right">
+              <h1 className="whitespace-nowrap text-xl md:text-4xl font-semibold tracking-tight leading-none text-slate-900" dir="rtl">
+                מסדר התמלולים <span className="text-blue-600">החכם</span>
+              </h1>
+              <span className="mt-1 w-fit text-[10px] md:text-xs bg-blue-100 text-blue-800 px-2.5 py-0.5 rounded-full font-medium">גרסה {APP_VERSION}</span>
+            </div>
+          </div>
+           <p className="hidden md:block text-base text-slate-600 max-w-2xl mx-auto leading-relaxed px-4" dir="rtl">
+            העלו קובץ, הדביקו טקסט או הזינו קישור, והמערכת תסדר את התמלול למבנה קריא, תתקן כתיב ותשמור על כל התוכן המקורי.
+</p>
+          <button 
+            onClick={() => {
+              if (confirm("האם לרענן את האפליקציה ולנקות את הזיכרון?")) {
+                clearLocalStorage();
+if ('serviceWorker' in navigator) {
+                  navigator.serviceWorker.getRegistrations().then(function(registrations) {
+                    for(let registration of registrations) {
+                      registration.unregister();
+                    }
+                   });
+                }
+                window.location.reload();
+}
+            }}
+            className="text-[9px] md:text-xs text-slate-400 hover:text-slate-600 underline mt-0 md:mt-2 block mx-auto"
+          >
+            רענן אפליקציה ונקה זיכרון (אם יש בעיות)
+          </button>
+        </header>
+
+        {/* Mobile Tabs */}
+        {history.length > 0 
+&& (
+          <div className="lg:hidden flex bg-sky-50 p-1 rounded-xl mb-4 shadow-inner" dir="rtl">
+            <button
+              onClick={() => setMainTab('new')}
+              className={`flex-1 flex items-center justify-center gap-2 py-2.5 px-4 rounded-lg text-sm font-bold transition-all ${mainTab === 'new' ? 'bg-white text-blue-700 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}
+            >
+               <FileText className="w-4 h-4" /> הוספת תמלול
+            </button>
+            <button
+              onClick={() => setMainTab('history')}
+              className={`flex-1 flex items-center justify-center gap-2 py-2.5 px-4 rounded-lg text-sm font-bold transition-all ${mainTab === 'history' ?
+'bg-white text-blue-700 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}
+            >
+              <History className="w-4 h-4" /> התמלולים שלי
+            </button>
+          </div>
+        )}
+
+        <div 
+          className={`flex flex-col ${history.length > 0 ?
+'lg:flex-row' : ''} gap-4 lg:gap-0 items-start relative`}
+          style={{ '--right-pane-width': `${rightPaneWidth}%` } as React.CSSProperties}
+        >
+          {/* Right Side (Input) */}
+          <div className={`${history.length > 0 ?
+'w-full lg:w-[var(--right-pane-width)] lg:sticky lg:top-8 lg:pl-4' : 'max-w-5xl mx-auto w-full'} space-y-4 md:space-y-8 shrink-0 ${history.length > 0 && mainTab === 'history' ?
+'hidden lg:block' : ''}`}>
+            {!hasApiKey && (
+          <div className="bg-amber-50 border border-amber-200 p-3 md:p-4 rounded-xl flex flex-col sm:flex-row items-center justify-between gap-2 md:gap-4 shadow-sm" dir="rtl">
+            <div className="flex items-center gap-2 md:gap-3">
+              <div className="bg-amber-100 p-1.5 md:p-2 rounded-full text-amber-600">
+                <Key size={16} className="md:w-5 md:h-5" />
+               </div>
+              <div>
+                <h3 className="font-bold text-amber-900 text-sm md:text-base">חיבור חשבון בתשלום</h3>
+                <p className="text-xs md:text-sm text-amber-700">כדי למנוע שגיאות עומס (Rate Limits), אנא חבר את מפתח ה-API של חשבון ה-Google Cloud שלך.</p>
+              </div>
+             </div>
+            <button 
+              onClick={handleConnectKey}
+              className="bg-amber-500 hover:bg-amber-600 text-white px-3 md:px-4 py-1.5 md:py-2 rounded-lg text-sm md:text-base font-medium transition-colors whitespace-nowrap"
+            >
+              הגדר מפתח API
+            </button>
+          </div>
+        )}
+
+        {/* Input Section */}
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white/85 px-3 py-2 shadow-sm" dir="rtl">
+          <div className="text-right">
+            <p className="text-sm font-bold text-slate-700">גיבוי היסטוריית תמלולים</p>
+            <p className="text-[10px] md:text-xs text-slate-500">הורדה וייבוא של היסטוריית התמלולים בפורמט JSON.</p>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              onClick={handleExportHistoryBackup}
+              disabled={!user || isExportingHistoryBackup || isImportingHistoryBackup}
+              title={user ? 'הורד גיבוי JSON מהענן' : 'יש להתחבר כדי להוריד גיבוי מהענן'}
+              className="bg-green-100 text-green-700 hover:bg-green-200 disabled:opacity-50 disabled:cursor-not-allowed text-[10px] md:text-xs font-bold px-2.5 md:px-3 py-1.5 rounded flex items-center gap-1 transition-colors shadow-sm"
+            >
+              {isExportingHistoryBackup ? (
+                <Loader2 size={12} className="animate-spin md:w-[14px] md:h-[14px]" />
+              ) : (
+                <Download size={12} className="md:w-[14px] md:h-[14px]" />
+              )}
+              גיבוי JSON
+            </button>
+            <button
+              onClick={openHistoryBackupImport}
+              disabled={isExportingHistoryBackup || isImportingHistoryBackup}
+              title="ייבא גיבוי JSON מהמחשב"
+              className="bg-blue-100 text-blue-700 hover:bg-blue-200 disabled:opacity-50 disabled:cursor-not-allowed text-[10px] md:text-xs font-bold px-2.5 md:px-3 py-1.5 rounded flex items-center gap-1 transition-colors shadow-sm"
+            >
+              {isImportingHistoryBackup ? (
+                <Loader2 size={12} className="animate-spin md:w-[14px] md:h-[14px]" />
+              ) : (
+                <Upload size={12} className="md:w-[14px] md:h-[14px]" />
+              )}
+              ייבוא JSON
+            </button>
+            <input
+              ref={historyBackupInputRef}
+              type="file"
+              accept="application/json,.json"
+              onChange={handleHistoryBackupImport}
+              className="hidden"
+            />
+          </div>
+        </div>
+
+        <div className="work-panel bg-white p-3 md:p-6 rounded-xl md:rounded-2xl shadow-sm border border-slate-200">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 md:gap-6">
+            
+            {/* File Input */}
+            <div 
+className="flex flex-col h-full order-1 md:order-2">
+              <div className="flex items-center justify-end gap-2 mb-2">
+                <h3 className="text-sm font-bold text-slate-700" dir="rtl">העלאת קבצים</h3>
+                <FileAudio size={16} className="text-blue-600" />
+              </div>
+              <div 
+                className={`flex-grow border-2 border-dashed rounded-lg md:rounded-xl p-4 md:p-6 flex flex-col items-center justify-center gap-2 transition-colors cursor-pointer min-h-[160px] ${isDragging ?
+'border-blue-500 bg-blue-50' : 'border-slate-300 hover:border-blue-400 hover:bg-slate-50'}`}
+                onClick={() => fileInputRef.current?.click()}
+                onDragOver={onDragOver}
+                onDragLeave={onDragLeave}
+                onDrop={onDrop}
+              >
+                <input 
+                  type="file" 
+                  ref={fileInputRef}
+                  onChange={(e) => {
+                    if (e.target.files && e.target.files.length > 0) {
+                       handleFilesAdded(Array.from(e.target.files));
+                      e.target.value = '';
+// Reset input
+                    }
+                  }}
+                  accept="audio/*,video/*,.pdf,.txt,.doc,.docx,.rtf"
+                  multiple
+                  className="hidden"
+                 />
+                <div className={`w-10 h-10 rounded-full flex items-center justify-center mb-1 transition-colors ${isDragging ?
+'bg-blue-100 text-blue-600' : 'bg-sky-50 text-slate-500'}`}>
+                  <Upload size={20} />
+                </div>
+                <div className="text-center">
+                  <p className="text-sm font-medium text-slate-700">לחצו או גררו קבצים לכאן</p>
+                  
+<p className="text-xs text-slate-500 mt-1">ניתן להעלות מספר קבצים יחד (MP3, MP4, DOCX, PDF, TXT)</p>
+                </div>
+              </div>
+            </div>
+
+            {/* Text Input */}
+            <div className="flex flex-col h-full order-2 md:order-1">
+              
+<div className="flex items-center justify-end gap-2 mb-2">
+                <h3 className="text-sm font-bold text-slate-700" dir="rtl">הזנת טקסט</h3>
+                <FileText size={16} className="text-blue-600" />
+              </div>
+              <div className="relative flex-grow flex flex-col">
+                <textarea
+                   dir="rtl"
+                  value={inputText}
+                  onChange={(e) => {
+                    setInputText(e.target.value);
+setInputType('text');
+                  }}
+                  placeholder="הדביקו כאן את התמלול הגולמי..."
+                  className="w-full flex-grow min-h-[120px] p-2 md:p-3 rounded-lg md:rounded-xl border border-slate-200 bg-slate-50 focus:bg-white focus:ring-2 focus:ring-blue-500 focus:border-blue-500 transition-all resize-none text-slate-800 placeholder:text-slate-400 text-xs md:text-sm"
+                />
+                {inputText.trim() && (
+                   <div className="absolute bottom-14 left-2 bg-white/80 backdrop-blur-sm px-1.5 py-0.5 rounded text-[9px] md:text-[10px] font-bold text-slate-500 border border-slate-100 shadow-sm" dir="rtl">
+                    {inputText.trim().split(/\s+/).filter(w => w.length > 0).length.toLocaleString()} מילים
+                  </div>
+                )}
+                 <button
+                  onClick={() => { setInputType('text');
+setIsWizardOpen(true); }}
+                  disabled={!inputText.trim()}
+                  className="mt-3 w-full font-medium py-2 md:py-3 px-4 md:px-6 rounded-lg md:rounded-xl transition-all flex items-center justify-center gap-1.5 md:gap-2 shadow-sm hover:shadow-md text-sm md:text-base bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  המשך עם טקסט
+                 </button>
+              </div>
+            </div>
+
+          </div>
+        </div>
+        </div>
+
+        {/* Resizer */}
+        {history.length > 0 && (
+          <div 
+             className="hidden lg:flex w-4 cursor-col-resize items-center justify-center shrink-0 z-10 hover:bg-slate-100/50 transition-colors rounded-full mx-1 self-stretch"
+            onMouseDown={startResizing}
+          >
+            <div className={`w-1 h-12 rounded-full transition-colors ${isResizing ? 'bg-blue-500' : 'bg-slate-200'}`} />
+          </div>
+        )}
+
+        {/* Left Side (History) */}
+         {history.length > 0 && (
+          <div className={`flex-1 min-w-0 w-full lg:pr-4 ${mainTab === 'new' ?
+'hidden lg:block' : ''}`}>
+            <div className="flex flex-col md:flex-row gap-2 md:gap-6" dir="rtl">
+            {/* Sidebar Tabs */}
+            <div className="w-full md:w-48 shrink-0 flex flex-col gap-2 md:gap-3 pb-2 md:pb-0 md:pl-4 overflow-x-auto hide-scrollbar">
+              <div className="flex flex-wrap md:flex-col gap-1.5 md:gap-3 w-full pb-1 md:pb-0">
+                <button 
+                   onClick={() => setActiveTab('all')} 
+                  className={`whitespace-nowrap shrink-0 w-fit md:w-full text-right px-1.5 py-0.5 md:px-4 md:py-3 text-[11px] md:text-base font-medium transition-all rounded-lg flex items-center justify-center md:justify-between gap-1 md:gap-2 border shadow-sm ${activeTab === 'all' ?
+'bg-blue-50 border-blue-200 text-blue-800' : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50 hover:border-slate-300'}`}
+                >
+                  <span>הכל</span>
+                  <span className={`text-[10px] md:text-xs px-1.5 md:px-2 py-0.5 rounded-full font-bold ${activeTab === 'all' ?
+'bg-blue-200 text-blue-900' : 'bg-sky-50 text-slate-600'}`}>{history.filter(i => i.folder !== 'פח אשפה').length}</span>
+                </button>
+                <button 
+                  onClick={() => setActiveTab('ראשי')} 
+                  className={`whitespace-nowrap shrink-0 w-fit md:w-full text-right px-1.5 py-0.5 md:px-4 md:py-3 text-[11px] md:text-base font-medium transition-all rounded-lg flex items-center justify-center md:justify-between gap-1 
+md:gap-2 border shadow-sm ${activeTab === 'ראשי' ? 'bg-blue-50 border-blue-200 text-blue-800' : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50 hover:border-slate-300'}`}
+                >
+                  <span>ראשי</span>
+                  <span className={`text-[10px] md:text-xs px-1.5 md:px-2 py-0.5 rounded-full font-bold ${activeTab === 'ראשי' ?
+'bg-blue-200 text-blue-900' : 'bg-sky-50 text-slate-600'}`}>{history.filter(i => (i.folder || 'ראשי') === 'ראשי').length}</span>
+                </button>
+                <button 
+                  onClick={() => setActiveTab('processing')} 
+                  className={`whitespace-nowrap shrink-0 w-fit md:w-full text-right px-1.5 py-0.5 md:px-4 md:py-3 text-[11px] md:text-base font-medium transition-all rounded-lg flex items-center justify-center md:justify-between 
+gap-1 md:gap-2 border shadow-sm ${activeTab === 'processing' ? 'bg-blue-50 border-blue-200 text-blue-800' : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50 hover:border-slate-300'}`}
+                >
+                  <span>פעילים</span>
+                  <span className={`text-[10px] md:text-xs px-1.5 md:px-2 py-0.5 rounded-full font-bold ${activeTab === 'processing' ?
+'bg-blue-200 text-blue-900' : 'bg-sky-50 text-slate-600'}`}>{history.filter(i => i.status === 'processing' && i.folder !== 'פח אשפה').length}</span>
+                </button>
+                {allFolders.map(folder => (
+                  <div 
+                    key={folder}
+                    draggable
+                    onDragStart={(e) => {
+                      setDraggedTab(folder);
+                      if (e.dataTransfer) {
+                        e.dataTransfer.effectAllowed = 
+'move';
+                        e.dataTransfer.setData('text/plain', folder);
+                      }
+                    }}
+                    onDragOver={(e) => {
+                        e.preventDefault();
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      if (draggedTab && 
+draggedTab !== folder) {
+                        const newOrder = [...allFolders];
+                        const draggedIndex = newOrder.indexOf(draggedTab);
+                        const targetIndex = newOrder.indexOf(folder);
+newOrder.splice(draggedIndex, 1);
+                        newOrder.splice(targetIndex, 0, draggedTab);
+                        setCustomFolderOrder(newOrder);
+                      }
+                      setDraggedTab(null);
+}}
+                    onDragEnd={() => setDraggedTab(null)}
+                    className={`relative whitespace-nowrap shrink-0 w-fit md:w-full flex items-center justify-between gap-0.5 md:gap-1 transition-all rounded-lg border shadow-sm cursor-grab active:cursor-grabbing ${activeTab === folder ?
+'bg-blue-50 border-blue-200 text-blue-800' : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50 hover:border-slate-300'} ${draggedTab === folder ?
+'opacity-50' : ''}`}
+                  >
+                    {editingFolder === folder ?
+(
+                      <div className="flex items-center w-full px-2 py-1.5 md:py-2.5 gap-2">
+                        <input
+                          type="text"
+                           value={editFolderName}
+                          onChange={(e) => setEditFolderName(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') handleRenameFolder(folder);
+                             if (e.key === 'Escape') setEditingFolder(null);
+                          }}
+                          className="w-full bg-white border border-blue-300 rounded px-2 py-1 text-sm outline-none focus:ring-2 focus:ring-blue-500/20"
+                           autoFocus
+                          onClick={(e) => e.stopPropagation()}
+                        />
+                        <button onClick={(e) => { e.stopPropagation(); handleRenameFolder(folder); }} className="p-1 text-blue-600 hover:bg-blue-100 rounded">
+                           <Check size={14} />
+                        </button>
+                      </div>
+                    ) : (
+                       <>
+                        <button 
+                          onClick={() => setActiveTab(folder)} 
+                          className="flex-1 text-right px-1.5 
+py-0.5 md:px-4 md:py-3 text-[11px] md:text-base font-medium flex items-center justify-between gap-1 md:gap-2"
+                        >
+                          <span>{folder}</span>
+                          <span className={`text-[10px] md:text-xs px-1.5 md:px-2 py-0.5 rounded-full font-bold shrink-0 ${activeTab === folder ?
+'bg-blue-200 text-blue-900' : 'bg-sky-50 text-slate-600'}`}>{history.filter(i => (i.folder || 'ראשי') === folder).length}</span>
+                        </button>
+                        <div className="relative px-1 shrink-0">
+                          <button 
+                             onClick={(e) => {
+                              e.stopPropagation();
+setActiveFolderMenu(activeFolderMenu === folder ? null : folder);
+                            }}
+                            className="p-1.5 text-slate-400 hover:text-slate-700 hover:bg-slate-100/50 rounded-md transition-colors"
+                          >
+                            <MoreVertical size={16} />
+                           </button>
+                          <AnimatePresence>
+                            {activeFolderMenu === folder && (
+                               <>
+                                <div className="fixed inset-0 z-10" onClick={(e) => { e.stopPropagation(); setActiveFolderMenu(null); }} />
+                                <motion.div 
+                                   initial={{ opacity: 0, y: -10, scale: 0.95 }}
+                                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                                  exit={{ opacity: 0, y: -10, scale: 0.95 }}
+                                  transition={{ duration: 0.15, ease: "easeOut" }}
+                                  className="absolute left-0 mt-1 w-32 bg-white rounded-lg shadow-lg border border-slate-200 py-1 z-20"
+                                 >
+                                  <button
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+setEditingFolder(folder);
+                                      setEditFolderName(folder);
+                                      setActiveFolderMenu(null);
+                                    }}
+                                    className="w-full text-right px-3 py-1.5 text-sm text-slate-700 hover:bg-slate-50 flex items-center gap-2"
+                                  >
+                                    <Edit2 size={14} /> שינוי שם
+                                  </button>
+                                  <button
+                                     onClick={(e) => {
+                                      e.stopPropagation();
+setFolderToDelete(folder);
+                                      setActiveFolderMenu(null);
+                                    }}
+                                    className="w-full text-right px-3 py-1.5 text-sm text-red-600 hover:bg-red-50 flex items-center gap-2"
+                                  >
+                                   <Trash2 size={14} /> מחיקה
+                                  </button>
+                                </motion.div>
+                               </>
+                            )}
+                          </AnimatePresence>
+                        </div>
+                       </>
+                    )}
+                  </div>
+                ))}
+                <div className="hidden md:block w-full h-px bg-slate-100 my-1"></div>
+                 <button 
+                  onClick={() => setActiveTab('פח אשפה')} 
+                  className={`whitespace-nowrap shrink-0 w-fit md:w-full text-right px-1.5 py-0.5 md:px-4 md:py-3 text-[11px] md:text-base font-medium transition-all rounded-lg flex items-center justify-center md:justify-between gap-1 md:gap-2 border shadow-sm ${activeTab === 'פח אשפה' ?
+'bg-red-50 border-red-200 text-red-800' : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50 hover:border-slate-300'}`}
+                >
+                  <span>פח אשפה</span>
+                  <span className={`text-[10px] md:text-xs px-1.5 md:px-2 py-0.5 rounded-full font-bold ${activeTab === 'פח אשפה' ?
+'bg-red-200 text-red-900' : 'bg-sky-50 text-slate-600'}`}>{history.filter(i => i.folder === 'פח אשפה').length}</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Main Content Area */}
+            <div className="flex-1 min-w-0 space-y-1 md:space-y-2">
+              <div className="flex items-center 
+justify-between px-1 md:px-2 flex-wrap gap-1 md:gap-2 border-b border-slate-200 pb-1 md:pb-2">
+              <div className="flex items-center gap-1 md:gap-1.5 flex-wrap">
+                <button 
+                  onClick={handleClearAll}
+                  className={`text-[9px] md:text-xs font-medium flex items-center gap-0.5 md:gap-1 px-1.5 py-0.5 rounded transition-colors ${showClearConfirm ?
+'bg-red-100 text-red-700' : 'text-red-500 hover:text-red-700 hover:bg-red-50'}`}
+                >
+                  <Trash2 size={10} className="md:w-3 md:h-3" /> {showClearConfirm ?
+'לחץ שוב לאישור מחיקה' : selectedItems.size > 0 ? 'מחק נבחרים' : activeTab === 'פח אשפה' ?
+'רוקן פח אשפה' : 'נקה הכל'}
+                </button>
+                {selectedItems.size > 0 && activeTab === 'פח אשפה' && (
+                  <button 
+                    onClick={handleRestoreSelected}
+                     className="text-[9px] md:text-xs font-medium flex items-center gap-0.5 md:gap-1 px-1.5 py-0.5 rounded bg-blue-100 text-blue-700 hover:bg-blue-200 transition-colors"
+                  >
+                    <Undo2 size={10} className="md:w-3 md:h-3" /> שחזר נבחרים
+                  </button>
+                )}
+                 {filteredHistory.some(item => item.status === 'idle') && (
+                  <button 
+                    onClick={handleProcessAllIdle}
+                    className="text-[9px] md:text-xs font-medium flex items-center gap-0.5 md:gap-1 px-1.5 py-0.5 rounded bg-blue-100 text-blue-700 hover:bg-blue-200 transition-colors"
+                  >
+                    <RefreshCw size={10} className="md:w-3 md:h-3" /> התחל את כל הממתינים בלשונית
+                  </button>
+                )}
+                <button 
+                   onClick={toggleSelectAll}
+                  className="text-[9px] md:text-xs font-medium flex items-center gap-0.5 md:gap-1 px-1.5 py-0.5 rounded bg-sky-50 text-slate-700 hover:bg-slate-100 transition-colors"
+                >
+                  <Check size={10} className="md:w-3 md:h-3" /> {selectedItems.size === filteredHistory.length && filteredHistory.length > 0 ?
+'בטל בחירה' : 'בחר הכל בלשונית'}
+                </button>
+                <button 
+                  onClick={toggleExpandAll}
+                  className="text-[9px] md:text-xs font-medium flex items-center gap-0.5 md:gap-1 px-1.5 py-0.5 rounded bg-sky-50 text-slate-700 hover:bg-slate-100 transition-colors"
+                 >
+                  {filteredHistory.length > 0 && filteredHistory.every(item => item.isExpanded) ?
+<ChevronUp size={10} className="md:w-3 md:h-3" /> : <ChevronDown size={10} className="md:w-3 md:h-3" />}
+                  {filteredHistory.length > 0 && filteredHistory.every(item => item.isExpanded) ?
+'צמצם הכל' : 'הרחב הכל'}
+                </button>
+                {selectedItems.size > 0 && activeTab !== 'פח אשפה' && (
+                  <>
+                    <button
+                       onClick={() => {
+                        setItemsToShare(history.filter(i => selectedItems.has(i.id)));
+                        setShowShareModal(true);
+                      }}
+                       className="text-[9px] md:text-xs font-medium flex items-center gap-0.5 md:gap-1 px-1.5 py-0.5 rounded bg-blue-100 text-blue-700 hover:bg-blue-200 transition-colors"
+                    >
+                      <Share2 size={10} className="md:w-3 md:h-3" /> שתף נבחרים
+                    </button>
+                     <div className="relative">
+                      <button 
+                        onClick={() => setShowMoveMenu(!showMoveMenu)}
+                        className="text-[9px] md:text-xs font-medium flex items-center gap-0.5 md:gap-1 px-1.5 py-0.5 rounded bg-purple-100 text-purple-700 hover:bg-purple-200 transition-colors"
+                       >
+                        העבר ללשונית... <ChevronDown size={10} className="md:w-3 md:h-3" />
+                      </button>
+                      <AnimatePresence>
+                         {showMoveMenu && (
+                          <>
+                            <div className="fixed inset-0 z-10" onClick={() => setShowMoveMenu(false)} />
+                            <motion.div 
+                              initial={{ opacity: 0, y: -10, scale: 0.95 }}
+                              animate={{ opacity: 1, y: 0, scale: 1 }}
+                               exit={{ opacity: 0, y: -10, scale: 0.95 }}
+                              transition={{ duration: 0.15, ease: "easeOut" }}
+                              className="absolute top-full right-0 mt-1 w-48 bg-white rounded-lg shadow-lg border border-slate-200 py-1 z-20" 
+                            dir="rtl"
+                            >
+                              <button
+                                 onClick={() => handleMoveSelected('ראשי')}
+                                className="w-full text-right px-4 py-2 text-sm text-slate-700 hover:bg-sky-50"
+                              >
+                                 ראשי
+                              </button>
+                              {allFolders.map(folder => (
+                                 <button
+                                  key={folder}
+                                  onClick={() => handleMoveSelected(folder)}
+                                   className="w-full text-right px-4 py-2 text-sm text-slate-700 hover:bg-sky-50"
+                                >
+                                  {folder}
+                                 </button>
+                              ))}
+                              <div className="h-px bg-slate-100 my-1"></div>
+                               {!isCreatingTab ? (
+                                <button
+                                  onClick={() => setIsCreatingTab(true)}
+                                   className="w-full text-right px-4 py-2 text-sm text-blue-600 hover:bg-blue-50 font-medium"
+                                >
+                                  + לשונית חדשה
+                                 </button>
+                              ) : (
+                                <div className="px-4 py-2 flex flex-col gap-2">
+                                   <input 
+                                    type="text" 
+                                    value={newTabName}
+                                      onChange={e => setNewTabName(e.target.value)}
+                                    placeholder="שם הלשונית..."
+                                     className="w-full text-sm border border-slate-300 rounded px-2 py-1 outline-none focus:border-blue-500"
+                                    autoFocus
+                                    onKeyDown={e => {
+                                       if (e.key === 'Enter') confirmCreateTab();
+if (e.key === 'Escape') {
+                                        setIsCreatingTab(false);
+setNewTabName("");
+                                      }
+                                    }}
+                                  />
+                                   <div className="flex gap-2 justify-end">
+                                    <button onClick={() => { setIsCreatingTab(false);
+setNewTabName(""); }} className="text-xs text-slate-500 hover:text-slate-700">ביטול</button>
+                                    <button onClick={confirmCreateTab} className="text-xs text-blue-600 font-bold hover:text-blue-700">צור והעבר</button>
+                                  </div>
+                                 </div>
+                              )}
+                            </motion.div>
+                          </>
+                         )}
+                      </AnimatePresence>
+                    </div>
+                  </>
+                )}
+               </div>
+              <div className="flex items-center gap-1.5 md:gap-2 flex-wrap" dir="rtl">
+                <h2 className="text-sm md:text-lg font-bold text-slate-800 flex items-center gap-1 md:gap-1.5">
+                  <History size={14} className="md:w-4 md:h-4 text-slate-500" /> רשימת תמלולים
+                </h2>
+                 <div className="h-3 md:h-5 w-px bg-slate-200 mx-1 hidden sm:block"></div>
+                <div className="flex items-center gap-1 md:gap-1.5 bg-white px-1 md:px-1.5 py-0.5 rounded border border-slate-200 shadow-sm">
+                  <ArrowUpDown size={10} className="md:w-3 md:h-3 text-slate-400" />
+                  <select 
+                     value={sortBy} 
+                    onChange={(e) => setSortBy(e.target.value as any)}
+                    className="text-[10px] md:text-xs bg-transparent border-none text-slate-700 focus:ring-0 cursor-pointer outline-none p-0"
+                    dir="rtl"
+                  >
+                     <option value="custom">סדר מותאם (גרירה)</option>
+                    <option value="date">תאריך</option>
+                    <option value="title">שם קובץ</option>
+                    <option value="words">מספר מילים</option>
+                     <option value="type">סוג קלט</option>
+                  </select>
+                  {sortBy !== 'custom' && (
+                    <button 
+                      onClick={() => setSortOrder(prev => prev === 'asc' ?
+'desc' : 'asc')}
+                      className="p-1 rounded hover:bg-sky-50 text-slate-500 transition-colors"
+                      title={sortOrder === 'asc' ?
+'סדר עולה' : 'סדר יורד'}
+                    >
+                      {sortOrder === 'asc' ?
+<ChevronUp size={14} /> : <ChevronDown size={14} />}
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <motion.div
+               key={activeTab}
+              initial={{ opacity: 0, y: 10 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.3 }}
+            >
+              {sortedHistory.map((item) => (
+                 <HistoryCard 
+                  key={item.id} 
+                  item={item} 
+                  onDelete={() => handleDelete(item.id)}
+                  onRestore={() => handleRestore(item.id)}
+                   onToggle={() => toggleExpand(item.id)}
+                  onRetry={() => handleProcessItem(item.id)}
+                  onContinue={() => handleContinue(item.id)}
+                  onRestart={() => handleProcessItem(item.id, true)}
+                  onReprocessText={() => handleReprocessText(item.id)}
+                   onEdit={(text) => updateHistoryItem(item.id, { 
+                    resultText: text, 
+                    resultWordCount: text.trim().split(/\s+/).filter(w => w.length > 0).length 
+                  })}
+                  onEditTitle={(title) => updateHistoryItem(item.id, 
+{ title })}
+                  onUpdateSpeakerNames={(names) => updateHistoryItem(item.id, { speakerNames: names })}
+                  onUpdateCustomPrompt={(prompt) => updateHistoryItem(item.id, { customPrompt: prompt })}
+                  onUpdateLessonSpeaker={(speaker) => updateHistoryItem(item.id, { lessonSpeaker: speaker })}
+                  onUpdateLessonTopic={(topic) => updateHistoryItem(item.id, { lessonTopic: topic })}
+                   onUpdateTranscriptionType={(type) => updateHistoryItem(item.id, { transcriptionType: type })}
+                  onFileUpload={(file) => updateHistoryItem(item.id, { rawFile: file, title: file.name })}
+                  onAbort={() => abortTask(item.id)}
+                  onShare={() => { setItemsToShare([item]);
+setShowShareModal(true); }}
+                  formatTime={formatTime}
+                  draggable={sortBy === 'custom'}
+                  onDragStart={(e) => handleDragStartItem(e, item.id)}
+                  onDragOver={(e) => handleDragOverItem(e, item.id)}
+                  onDragEnd={handleDragEndItem}
+                   isDragging={draggedItemId === item.id}
+                  isSelected={selectedItems.has(item.id)}
+                  onToggleSelect={() => toggleSelection(item.id)}
+                  activeMenuId={activeMenuId}
+                  setActiveMenuId={setActiveMenuId}
+                 />
+              ))}
+            </motion.div>
+            </div>
+          </div>
+          </div>
+        )}
+        </div>
+
+        {/* Delete Folder Dialog */}
+         {folderToDelete && (
+          <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4 backdrop-blur-sm">
+            <div className="bg-white rounded-2xl shadow-xl max-w-md w-full p-6 space-y-4" dir="rtl">
+              <h3 className="text-xl font-bold text-slate-900">מחיקת לשונית</h3>
+              <p className="text-slate-600 text-sm">
+                בלשונית <strong>{folderToDelete}</strong> יש {history.filter(i => i.folder 
+=== folderToDelete).length} תמלולים. מה תרצה לעשות איתם?
+              </p>
+              
+              <div className="space-y-2 mt-4">
+                <label className="flex items-center gap-2 p-3 border rounded-lg cursor-pointer hover:bg-slate-50 transition-colors">
+                  <input 
+                    type="radio" 
+                    name="deleteAction" 
+                    value="move" 
+                    checked={deleteFolderAction === 'move'} 
+                    onChange={() => setDeleteFolderAction('move')}
+                   className="text-blue-600 focus:ring-blue-500"
+                  />
+                  <span className="text-sm font-medium">העבר ללשונית אחרת:</span>
+                  <select 
+                    value={deleteFolderTarget}
+                   onChange={(e) => setDeleteFolderTarget(e.target.value)}
+                    disabled={deleteFolderAction !== 'move'}
+                    className="text-sm border border-slate-300 rounded px-2 py-1 outline-none focus:border-blue-500 disabled:opacity-50"
+                  >
+                    <option 
+value="ראשי">ראשי</option>
+                    {allFolders.filter(f => f !== folderToDelete).map(f => (
+                      <option key={f} value={f}>{f}</option>
+                    ))}
+                  </select>
+                 </label>
+                
+                <label className="flex items-center gap-2 p-3 border rounded-lg cursor-pointer hover:bg-slate-50 transition-colors">
+                  <input 
+                    type="radio" 
+                    name="deleteAction" 
+                    value="trash" 
+                    checked={deleteFolderAction === 'trash'} 
+                    onChange={() => setDeleteFolderAction('trash')}
+                    className="text-red-600 focus:ring-red-500"
+                   />
+                  <span className="text-sm font-medium text-red-600">מחק את כל התמלולים (העבר לפח אשפה)</span>
+                </label>
+              </div>
+
+              <div className="flex justify-end gap-3 pt-4">
+                 <button 
+                  onClick={() => setFolderToDelete(null)}
+                  className="px-4 py-2 text-sm font-medium text-slate-600 hover:bg-sky-50 rounded-lg transition-colors"
+                >
+                  ביטול
+                </button>
+                 <button 
+                  onClick={confirmDeleteFolder}
+                  className="px-4 py-2 text-sm font-medium text-white bg-red-600 hover:bg-red-700 rounded-lg transition-colors"
+                >
+                  מחק לשונית
+                 </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* API Key Dialog */}
+        {showApiKeyDialog && (
+          <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4 backdrop-blur-sm">
+             <div className="bg-white rounded-2xl shadow-xl max-w-md w-full p-6 space-y-4" dir="rtl">
+              <h3 className="text-xl font-bold text-slate-900">הגדרת מפתח API</h3>
+              <p className="text-slate-600 text-sm">
+                כדי להשתמש באפליקציה ללא מגבלות, יש להזין מפתח API של Gemini.
+<br />
+                המפתח נשמר בדפדפן שלך בלבד.
+</p>
+              
+              <div className="space-y-2">
+                <label className="text-sm font-medium text-slate-700">מפתח API</label>
+                <input 
+                  type="password" 
+                   value={manualApiKey}
+                  onChange={(e) => setManualApiKey(e.target.value)}
+                  placeholder="הדבק כאן את המפתח..."
+                  className="w-full p-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none text-left"
+                  dir="ltr"
+                 />
+              </div>
+
+              <div className="flex justify-end gap-3 pt-2">
+                <button 
+                  onClick={() => setShowApiKeyDialog(false)}
+                  className="px-4 py-2 rounded-lg text-slate-600 hover:bg-sky-50 font-medium transition-colors"
+                 >
+                  ביטול
+                </button>
+                <button 
+                  onClick={saveManualApiKey}
+                   className="px-4 py-2 rounded-lg bg-blue-500 hover:bg-blue-600 text-white font-medium transition-colors shadow-sm shadow-blue-500/20"
+                >
+                  שמור ורענן
+                </button>
+              </div>
+              
+               <div className="pt-4 border-t border-slate-100">
+                <a 
+                  href="https://aistudio.google.com/app/apikey" 
+                  target="_blank" 
+                  rel="noopener noreferrer"
+                  className="text-xs text-blue-600 
+hover:text-blue-700 hover:underline flex items-center gap-1"
+                >
+                  אין לך מפתח?
+צור אחד כאן <LinkIcon size={10} />
+                </a>
+              </div>
+            </div>
+          </div>
+        )}
+        {/* Wizard Modal */}
+        {isWizardOpen && (
+          <div className="fixed inset-0 bg-black/50 
+flex items-center justify-center z-50 p-4 backdrop-blur-sm">
+            <div className="bg-white rounded-2xl shadow-xl max-w-lg w-full p-6 space-y-6" dir="rtl">
+              <div className="flex justify-between items-center border-b border-slate-100 pb-4">
+                <h3 className="text-xl font-bold text-slate-900">
+                  {wizardStep === 1 ? 'בחר סוג תוכן' : 'הגדרות נוספות'}
+                 </h3>
+                <button onClick={() => { setIsWizardOpen(false); setWizardStep(1); }} className="text-slate-400 hover:text-slate-600">
+                  <X size={20} />
+                </button>
+              </div>
+
+              {wizardStep === 1 && (
+                 <div className="grid grid-cols-2 gap-3">
+                  <button onClick={() => { setTranscriptionType('lesson');
+setWizardStep(2); }} className={`p-4 rounded-xl border-2 text-right transition-all ${transcriptionType === 'lesson' ?
+'border-blue-500 bg-blue-50' : 'border-slate-200 hover:border-blue-300 hover:bg-slate-50'}`}>
+                    <div className="flex items-center gap-2 mb-1">
+                      <BookOpen size={18} className={transcriptionType === 'lesson' ?
+'text-blue-600' : 'text-slate-500'} />
+                      <span className="font-bold text-slate-800">שיעור תורני</span>
+                    </div>
+                    <p className="text-xs text-slate-500">הרצאה או שיעור של דובר יחיד</p>
+                  </button>
+                   <button onClick={() => { setTranscriptionType('conversation'); setWizardStep(2);
+}} className={`p-4 rounded-xl border-2 text-right transition-all ${transcriptionType === 'conversation' ?
+'border-blue-500 bg-blue-50' : 'border-slate-200 hover:border-blue-300 hover:bg-slate-50'}`}>
+                    <div className="flex items-center gap-2 mb-1">
+                      <Users size={18} className={transcriptionType === 'conversation' ?
+'text-blue-600' : 'text-slate-500'} />
+                      <span className="font-bold text-slate-800">שיחה / ראיון</span>
+                    </div>
+                    <p className="text-xs text-slate-500">מספר דוברים, חלוקה לדוברים</p>
+                  </button>
+                   <button onClick={() => { setTranscriptionType('song'); setWizardStep(2);
+}} className={`p-4 rounded-xl border-2 text-right transition-all ${transcriptionType === 'song' ?
+'border-blue-500 bg-blue-50' : 'border-slate-200 hover:border-blue-300 hover:bg-slate-50'}`}>
+                    <div className="flex items-center gap-2 mb-1">
+                      <Music size={18} className={transcriptionType === 'song' ?
+'text-blue-600' : 'text-slate-500'} />
+                      <span className="font-bold text-slate-800">שיר / מוזיקה</span>
+                    </div>
+                    <p className="text-xs text-slate-500">תמלול מילה במילה, מבנה של שיר</p>
+                  </button>
+                   <button onClick={() => { setTranscriptionType('story'); setWizardStep(2);
+}} className={`p-4 rounded-xl border-2 text-right transition-all ${transcriptionType === 'story' ?
+'border-blue-500 bg-blue-50' : 'border-slate-200 hover:border-blue-300 hover:bg-slate-50'}`}>
+                    <div className="flex items-center gap-2 mb-1">
+                      <Sparkles size={18} className={transcriptionType === 'story' ?
+'text-blue-600' : 'text-slate-500'} />
+                      <span className="font-bold text-slate-800">סיפור ילדים</span>
+                    </div>
+                    <p className="text-xs text-slate-500">תמלול מדויק כולל גמגומים וקולות</p>
+                  </button>
+                   <button onClick={() => { setTranscriptionType('custom'); setWizardStep(2);
+}} className={`col-span-2 p-4 rounded-xl border-2 text-right transition-all ${transcriptionType === 'custom' ?
+'border-blue-500 bg-blue-50' : 'border-slate-200 hover:border-blue-300 hover:bg-slate-50'}`}>
+                    <div className="flex items-center gap-2 mb-1">
+                      <Settings size={18} className={transcriptionType === 'custom' ?
+'text-blue-600' : 'text-slate-500'} />
+                      <span className="font-bold text-slate-800">הוראות מותאמות אישית (שדה חופשי)</span>
+                    </div>
+                    <p className="text-xs text-slate-500">כתוב בעצמך איך בדיוק תרצה שהמערכת תתמלל את הקובץ</p>
+                  </button>
+                 </div>
+              )}
+
+              {wizardStep === 2 && (
+                <div className="space-y-4">
+                  {transcriptionType === 'lesson' && (
+                     <>
+                      <div className="space-y-1.5">
+                        <label className="text-sm font-medium text-slate-700">שם מוסר השיעור (יופיע בכותרת)</label>
+                        <input 
+                           type="text" 
+                          value={lessonSpeaker}
+                          onChange={(e) => setLessonSpeaker(e.target.value)}
+                          placeholder="לדוגמה: הרב יצחק יוסף"
+                           className="w-full p-2.5 rounded-lg border border-slate-200 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none"
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                         <label className="text-sm font-medium text-slate-700">נושא השיעור (יופיע בכותרת)</label>
+                        <input 
+                          type="text" 
+                           value={lessonTopic}
+                          onChange={(e) => setLessonTopic(e.target.value)}
+                          placeholder="לדוגמה: הלכות שבת"
+                          className="w-full p-2.5 rounded-lg border border-slate-200 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none"
+                         />
+                      </div>
+                    </>
+                  )}
+
+                  {transcriptionType === 
+'custom' && (
+                    <div className="space-y-3">
+                      <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 flex gap-2 items-start">
+                        <AlertTriangle size={16} className="text-amber-600 shrink-0 mt-0.5" />
+                         <p className="text-xs text-amber-800 leading-relaxed">
+                          <strong>שים לב!</strong> שימוש בשדה זה יגרום למערכת להתעלם לחלוטין מכל ההגדרות וההוראות המובנות שלנו.
+התמלול יתבצע אך ורק לפי ההוראות שתכתוב כאן.
+                        </p>
+                      </div>
+                      <div className="space-y-1.5">
+                        <div className="flex justify-between items-center">
+                           <label className="text-sm font-medium text-slate-700">הוראות למערכת</label>
+                          <button onClick={() => setShowTipsModal(true)} className="text-xs text-blue-600 hover:text-blue-700 flex items-center gap-1 font-medium bg-blue-50 px-2 py-1 rounded-md">
+                            <Lightbulb size={12} /> טיפים ורעיונות
+                           </button>
+                        </div>
+                        <textarea 
+                          value={customPrompt}
+                           onChange={(e) => setCustomPrompt(e.target.value)}
+                          placeholder="כתוב כאן את ההוראות שלך למערכת... למשל: 'תמלל מילה במילה, חלק לפסקאות קצרות, התעלם משיעולים...'"
+                          className="w-full p-3 rounded-lg border border-slate-200 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none min-h-[120px] resize-y text-sm"
+                         />
+                      </div>
+                      <div className="grid grid-cols-2 gap-3">
+                        <div className="space-y-1.5">
+                           <label className="text-sm font-medium text-slate-700">שם הדובר (אופציונלי)</label>
+                          <input 
+                            type="text" 
+                            value={lessonSpeaker}
+                             onChange={(e) => setLessonSpeaker(e.target.value)}
+                            placeholder="יופיע בכותרת"
+                            className="w-full p-2.5 rounded-lg border border-slate-200 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none text-sm"
+                           />
+                        </div>
+                        <div className="space-y-1.5">
+                          <label className="text-sm font-medium text-slate-700">נושא 
+(אופציונלי)</label>
+                          <input 
+                            type="text" 
+                            value={lessonTopic}
+                             onChange={(e) => setLessonTopic(e.target.value)}
+                            placeholder="יופיע בכותרת"
+                            className="w-full p-2.5 rounded-lg border border-slate-200 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none text-sm"
+                           />
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                   {transcriptionType !== 'custom' && transcriptionType !== 'lesson' && (
+                    <div className="space-y-4">
+                      <div className="space-y-1.5">
+                        <label className="text-sm font-medium text-slate-700">שמות הדוברים (אופציונלי)</label>
+                         <div className="flex gap-2">
+                          {speakerNames.map((name, index) => (
+                            <input
+                               key={index}
+                              type="text"
+                              value={name}
+                              onChange={(e) => {
+                                 const newNames = [...speakerNames];
+newNames[index] = e.target.value;
+                                setSpeakerNames(newNames);
+                              }}
+                              placeholder={`דובר ${index + 1}`}
+                              className="w-full p-2 rounded-lg border border-slate-200 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none text-sm"
+                             />
+                          ))}
+                        </div>
+                      </div>
+                      <div className="space-y-1.5">
+                         <label className="text-sm font-medium text-slate-700">אורך משוער במילים (אופציונלי)</label>
+                        <input 
+                          type="number" 
+                           value={approxWordCount || ''}
+                          onChange={(e) => setApproxWordCount(e.target.value)}
+                          placeholder="לדוגמה: 1500"
+                          className="w-full p-2.5 rounded-lg border border-slate-200 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none"
+                         />
+                      </div>
+                    </div>
+                  )}
+                </div>
+               )}
+
+              <div className="flex justify-between pt-4 border-t border-slate-100">
+                {wizardStep === 2 ?
+(
+                  <button 
+                    onClick={() => setWizardStep(1)}
+                    className="px-4 py-2 text-sm font-medium text-slate-600 hover:bg-sky-50 rounded-lg transition-colors"
+                  >
+                     חזור
+                  </button>
+                ) : (
+                  <div></div>
+                )}
+                <div className="flex gap-2">
+                   <button 
+                    onClick={() => { setIsWizardOpen(false);
+setWizardStep(1); }}
+                    className="px-4 py-2 text-sm font-medium text-slate-600 hover:bg-sky-50 rounded-lg transition-colors"
+                  >
+                    ביטול
+                  </button>
+                   {wizardStep === 2 && (
+                    <button 
+                      onClick={() => {
+                        handleProcess();
+                        setWizardStep(1);
+                       }}
+                      className="px-6 py-2 text-sm font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors shadow-sm"
+                    >
+                      התחל עיבוד
+                     </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+         {/* Tips Modal */}
+        {showTipsModal && (
+          <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-[60] p-4 backdrop-blur-sm">
+            <div className="bg-white rounded-2xl shadow-xl max-w-md w-full p-6 space-y-4" dir="rtl">
+              <div className="flex justify-between items-center border-b border-slate-100 pb-3">
+                <h3 className="text-lg font-bold text-slate-900 flex items-center gap-2">
+                   <Lightbulb className="text-amber-500" size={20} /> טיפים להוראות מותאמות
+                </h3>
+                <button onClick={() => setShowTipsModal(false)} className="text-slate-400 hover:text-slate-600">
+                  <X size={20} />
+                </button>
+               </div>
+              <div className="space-y-4 text-sm text-slate-700 max-h-[60vh] overflow-y-auto pr-1">
+                <p>כדי לקבל את התוצאה הטובה ביותר, כדאי להיות ספציפיים.
+הנה כמה רעיונות:</p>
+                <ul className="space-y-3 list-disc list-inside">
+                  <li><strong>סגנון התמלול:</strong> "תמלל מילה במילה כולל גמגומים", או "נקה את הטקסט ממילות קישור מיותרות כמו 'כאילו', 'בעצם'."</li>
+                  <li><strong>מבנה ופסקאות:</strong> "חלק את הטקסט לפסקאות קצרות של 3-4 משפטים", או "הוסף כותרות ביניים לפי נושאים."</li>
+                   <li><strong>דוברים:</strong> "הטקסט הוא ראיון בין דוד לשלמה. ציין מי מדבר בכל פעם."</li>
+                  <li><strong>אורך:</strong> "אל תקצר את הטקסט בכלל, שמור על 100% מהמילים המקוריות."</li>
+                  <li><strong>שפה:</strong> "תקן שגיאות דקדוק קלות, אבל שמור על סגנון הדיבור המקורי."</li>
+                </ul>
+                 <div className="bg-slate-50 p-3 rounded-lg border border-slate-200 mt-4">
+                  <p className="font-medium text-slate-800 mb-1">דוגמה להוראה טובה:</p>
+                  <p className="text-slate-600 text-xs italic">"אתה מתמלל מקצועי. תמלל את הקטע הבא מילה במילה.
+הטקסט הוא הרצאה. חלק לפסקאות קריאות. התעלם משיעולים ורעשי רקע.
+אל תוסיף שום טקסט משלך."</p>
+                </div>
+              </div>
+              <div className="pt-3 border-t border-slate-100 flex justify-end">
+                <button onClick={() => setShowTipsModal(false)} className="px-4 py-2 bg-blue-100 text-blue-700 hover:bg-blue-200 rounded-lg font-medium text-sm transition-colors">
+                  הבנתי, 
+תודה
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+      <ShareModal 
+        isOpen={showShareModal} 
+        onClose={() => setShowShareModal(false)} 
+         items={itemsToShare} 
+      />
+      <DebugLogModal
+        isOpen={showDebugModal}
+        onClose={() => setShowDebugModal(false)}
+      />
+      <ErrorOverlay
+        entry={latestRuntimeError}
+        isVisible={showRuntimeErrorOverlay}
+        onClose={() => setShowRuntimeErrorOverlay(false)}
+        onOpenLog={() => {
+          setShowRuntimeErrorOverlay(false);
+          setShowDebugModal(true);
+        }}
+      />
+      <button 
+        onClick={() => setShowDebugModal(true)}
+        className="fixed bottom-2 left-2 rounded-full border border-slate-200 bg-white/95 px-3 py-2 text-xs font-bold text-slate-700 shadow-sm transition-colors hover:bg-slate-50 hover:text-red-600 z-50"
+        title="יומן שגיאות"
+       >
+        <span className="flex items-center gap-2">
+          <Bug className="w-4 h-4" />
+          יומן שגיאות
+        </span>
+      </button>
+    </div>
+  );
+}
+
+const HistoryCard: React.FC<{ 
+  item: TranscriptionItem, 
+  onDelete: () => void, 
+  onRestore: () => void,
+  onToggle: () => void, 
+  onRetry: () => void, 
+  onContinue: () => void,
+  onRestart: () => void, 
+  onReprocessText: () => void,
+  onEdit: (text: string) => void, 
+  onEditTitle: (title: string) => void, 
+  onUpdateSpeakerNames: (names: string[]) => void,
+  onUpdateCustomPrompt: (prompt: string) => void,
+  onUpdateLessonSpeaker: (speaker: string) => void,
+  onUpdateLessonTopic: (topic: string) => void,
+  onUpdateTranscriptionType: (type: 'lesson' | 'conversation' | 'song' | 'story' | 'custom') => void,
+  onFileUpload: (file: File) => void,
+  onAbort: () => void,
+  onShare: () => void,
+  formatTime: (s: number) => string,
+  draggable?: boolean,
+  onDragStart?: (e: React.DragEvent) => void,
+  onDragOver?: (e: React.DragEvent) => void,
+  onDragEnd?: () => void,
+  isDragging?: boolean,
+  isSelected?: boolean,
+  onToggleSelect?: () => void,
+  activeMenuId: string | null,
+  setActiveMenuId: (id: string | null) => void
+}> = ({ item, onDelete, onRestore, onToggle, onRetry, onContinue, onRestart, onReprocessText, onEdit, onEditTitle, onUpdateSpeakerNames, onUpdateCustomPrompt, onUpdateLessonSpeaker, onUpdateLessonTopic, onUpdateTranscriptionType, onFileUpload, onAbort, onShare, formatTime, draggable, onDragStart, onDragOver, onDragEnd, isDragging, isSelected, onToggleSelect, activeMenuId, setActiveMenuId }) => {
+  const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
+  const [isSplitView, setIsSplitView] = useState(false);
+  const [copiedOriginal, setCopiedOriginal] = useState(false);
+  const [copiedResult, setCopiedResult] = useState(false);
+  const [highlightText, setHighlightText] = useState("");
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [mediaUrl, setMediaUrl] = useState<string | null>(null);
+  const handleCopy = async (text: string, type: 'original' | 'result') => {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast.success("הטקסט הועתק בהצלחה");
+      if (type === 'original') {
+        setCopiedOriginal(true);
+        setTimeout(() => setCopiedOriginal(false), 2000);
+      } else {
+        setCopiedResult(true);
+        setTimeout(() => setCopiedResult(false), 2000);
+      }
+    } catch (err) {
+      console.error('Failed to copy text:', err);
+    }
+  };
+
+  const handleTextareaSelect = (e: React.SyntheticEvent<HTMLTextAreaElement>) => {
+    const target = e.target as HTMLTextAreaElement;
+    const start = target.selectionStart;
+    const end = target.selectionEnd;
+    const text = target.value;
+    if (start !== end) {
+      setHighlightText(text.substring(start, end).trim());
+    } else {
+      // Find word at cursor
+      let left = start - 1;
+      while (left >= 0 && /\S/.test(text[left])) {
+        left--;
+      }
+      let right = start;
+      while (right < text.length && /\S/.test(text[right])) {
+        right++;
+      }
+      const word = text.substring(left + 1, right).trim();
+      if (word.length > 1 && !/^[.,!?;:()\[\]{}-]+$/.test(word)) {
+         const cleanWord = word.replace(/^[.,!?;:()\[\]{}-]+|[.,!?;:()\[\]{}-]+$/g, '');
+         setHighlightText(cleanWord);
+      } else {
+         setHighlightText("");
+      }
+    }
+  };
+  const renderHighlightedText = (text: string, highlight: string) => {
+    if (!highlight || highlight.length < 2) return text;
+    try {
+      const escapedHighlight = highlight.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const parts = text.split(new RegExp(`(${escapedHighlight})`, 'gi'));
+      return (
+        <>
+          {parts.map((part, i) => 
+            part.toLowerCase() === highlight.toLowerCase() ? (
+              <mark key={i} className="bg-yellow-300 text-slate-900 rounded-sm px-0.5">{part}</mark>
+            ) : (
+              part
+            )
+          )}
+        </>
+      );
+    } catch (e) {
+      return text;
+    }
+  };
+  useEffect(() => {
+    if (item.rawFile && (item.rawFile.type?.startsWith('audio/') || item.rawFile.type?.startsWith('video/'))) {
+      const url = URL.createObjectURL(item.rawFile);
+      setMediaUrl(url);
+      return () => URL.revokeObjectURL(url);
+    }
+  }, [item.rawFile]);
+  const isAudio = !!item.rawFile?.type?.startsWith('audio/') || (!item.rawFile && !!item.title?.match(/\.(mp3|wav|ogg|m4a|aac)$/i));
+  const isVideo = !!item.rawFile?.type?.startsWith('video/') || (!item.rawFile && !!item.title?.match(/\.(mp4|webm|avi|mov|mkv)$/i));
+  const hasOriginalText = !!(item.originalText || (item.inputType === 'text' && item.rawContent));
+  const originalText = item.originalText ||
+  (item.inputType === 'text' ? item.rawContent : '');
+
+  const isMissingFile = item.inputType === 'file' && (!item.rawFile || !item.rawFile.name);
+  const getInputTypeBadge = () => {
+    if (item.inputType === 'text') {
+      return <span className="text-[10px] px-2 py-0.5 rounded-full bg-purple-100 text-purple-800 font-medium whitespace-nowrap">טקסט מודבק</span>;
+    }
+    if (item.inputType === 'file') {
+      if (isAudio) {
+        return <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 font-medium whitespace-nowrap">קובץ שמע</span>;
+      }
+      if (isVideo) {
+        return <span className="text-[10px] px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 font-medium whitespace-nowrap">קובץ וידאו</span>;
+      }
+      return <span className="text-[10px] px-2 py-0.5 rounded-full bg-blue-100 text-blue-800 font-medium whitespace-nowrap">קובץ טקסט</span>;
+    }
+    return null;
+  };
+
+  const getTranscriptionTypeBadge = () => {
+    if (!item.transcriptionType) return null;
+    if (item.transcriptionType === 'lesson') {
+      return <span className="text-[10px] px-2 py-0.5 rounded-full bg-sky-50 text-slate-600 font-medium whitespace-nowrap flex items-center gap-1"><BookOpen size={10} /> שיעור</span>;
+    }
+    if (item.transcriptionType === 'conversation') {
+      return <span className="text-[10px] px-2 py-0.5 rounded-full bg-sky-50 text-slate-600 font-medium whitespace-nowrap flex items-center gap-1"><Users size={10} /> שיחה</span>;
+    }
+    if (item.transcriptionType === 'song') {
+      return <span className="text-[10px] px-2 py-0.5 rounded-full bg-sky-50 text-slate-600 font-medium whitespace-nowrap flex items-center gap-1"><Music size={10} /> שיר</span>;
+    }
+    if (item.transcriptionType === 'story') {
+      return <span className="text-[10px] px-2 py-0.5 rounded-full bg-sky-50 text-slate-600 font-medium whitespace-nowrap flex items-center gap-1"><Sparkles size={10} /> סיפור</span>;
+    }
+    if (item.transcriptionType === 'custom') {
+      return <span className="text-[10px] px-2 py-0.5 rounded-full bg-sky-50 text-slate-600 font-medium whitespace-nowrap flex items-center gap-1"><Settings size={10} /> מותאם אישית</span>;
+    }
+    return null;
+  };
+
+  return (
+    <div 
+      className={`history-card bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden transition-all ${isDragging ? 'opacity-50 scale-[0.98] shadow-md border-blue-300' : ''}`}
+      draggable={draggable}
+      onDragStart={onDragStart}
+      onDragOver={onDragOver}
+      onDragEnd={onDragEnd}
+    >
+      {/* Card Header (Always visible) */}
+      <div 
+        className={`p-1.5 md:p-2 flex flex-col md:flex-row items-center justify-between gap-1.5 md:gap-3 cursor-pointer hover:bg-slate-50 transition-colors ${item.isExpanded 
+? 'border-b border-slate-100' : ''}`}
+        onClick={onToggle}
+        dir="rtl"
+      >
+        <div className="flex items-center gap-1.5 md:gap-2 w-full md:w-auto justify-between md:justify-start">
+          <div className="flex gap-1 md:gap-1.5 items-center">
+            {onToggleSelect && (
+              <input 
+                 type="checkbox" 
+                checked={isSelected} 
+                onChange={(e) => { e.stopPropagation(); onToggleSelect();
+}}
+                className="w-3.5 h-3.5 md:w-4 md:h-4 text-blue-600 bg-sky-50 border-slate-300 rounded focus:ring-blue-500 cursor-pointer"
+                onClick={(e) => e.stopPropagation()}
+              />
+            )}
+            {draggable && (
+              <div 
+                 className="p-0.5 md:p-1 text-sky-300 hover:text-slate-500 cursor-grab active:cursor-grabbing"
+                onClick={(e) => e.stopPropagation()}
+                title="גרור לשינוי סדר"
+              >
+                <GripVertical size={16} className="md:w-[18px] md:h-[18px]" />
+               </div>
+            )}
+            
+            <div className="relative">
+              <button 
+                onClick={(e) => {
+                  e.stopPropagation();
+setActiveMenuId(activeMenuId === item.id ? null : item.id);
+                }}
+                className="p-1 md:p-1.5 text-slate-400 hover:text-slate-700 hover:bg-sky-50 rounded-md md:rounded-lg transition-colors"
+                title="פעולות נוספות"
+              >
+                <MoreVertical size={16} className="md:w-[18px] md:h-[18px]" />
+              </button>
+               
+              {activeMenuId === item.id && (
+                <>
+                  <div className="fixed inset-0 z-10" onClick={(e) => { e.stopPropagation(); setActiveMenuId(null); }} />
+                  <div className="absolute top-full right-0 mt-1 w-48 bg-white rounded-xl shadow-lg border border-slate-200 
+py-1 z-20" dir="rtl">
+                    {item.status === 'completed' && (
+                      <button 
+                        onClick={(e) => { e.stopPropagation(); setActiveMenuId(null); onShare(); }}
+                         className="w-full text-right px-4 py-2 text-sm text-slate-700 hover:bg-slate-50 flex items-center gap-2 transition-colors"
+                      >
+                        <Share2 size={14} /> שתף / ייצא
+                      </button>
+                     )}
+                    {item.folder === 'פח אשפה' ?
+(
+                      <button 
+                        onClick={(e) => { e.stopPropagation(); setActiveMenuId(null); onRestore(); }}
+                        className="w-full text-right px-4 py-2 text-sm text-blue-600 hover:bg-blue-50 flex items-center gap-2 transition-colors"
+                       >
+                        <Undo2 size={14} /> שחזר פריט
+                      </button>
+                    ) : null}
+                     <button 
+                      onClick={(e) => { 
+                        e.stopPropagation();
+setActiveMenuId(null);
+                        if (item.folder === 'פח אשפה') {
+                          if (showDeleteConfirm) {
+                            onDelete();
+} else {
+                            setShowDeleteConfirm(true);
+setTimeout(() => setShowDeleteConfirm(false), 3000);
+                          }
+                        } else {
+                          onDelete();
+}
+                      }}
+                      className="w-full text-right px-4 py-2 text-sm text-red-600 hover:bg-red-50 flex items-center gap-2 transition-colors"
+                    >
+                      <Trash2 size={14} /> {showDeleteConfirm 
+? "לחץ שוב למחיקה סופית" : item.folder === 'פח אשפה' ?
+"מחק לצמיתות" : "העבר לפח אשפה"}
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+
+            <button className="p-1 md:p-1.5 
+text-slate-400 hover:text-slate-700 hover:bg-sky-50 rounded-md md:rounded-lg transition-colors">
+              {item.isExpanded ?
+<ChevronUp size={16} className="md:w-[18px] md:h-[18px]" /> : <ChevronDown size={16} className="md:w-[18px] md:h-[18px]" />}
+            </button>
+          </div>
+          <div className="flex flex-col items-end" dir="rtl">
+            <input 
+              type="text"
+              value={item.title}
+               onChange={(e) => onEditTitle(e.target.value)}
+              onClick={(e) => e.stopPropagation()}
+              className="text-[10px] md:text-sm font-bold text-slate-800 bg-transparent border border-transparent hover:border-slate-200 focus:border-blue-500 focus:bg-white focus:ring-2 focus:ring-blue-200 rounded px-1 md:px-1.5 py-0.5 outline-none text-right truncate w-full max-w-[100px] sm:max-w-[150px] md:max-w-[250px] transition-all"
+              title="לחץ לעריכת כותרת"
+            />
+            <div className="flex items-center gap-0.5 
+md:gap-1.5 px-1 md:px-1.5 mt-0.5">
+              {getInputTypeBadge()}
+              {getTranscriptionTypeBadge()}
+              <span className="text-[7px] md:text-[10px] text-slate-500">{new Date(item.date).toLocaleString('he-IL')}</span>
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1 md:gap-2 flex-wrap justify-end w-full md:w-auto mt-1 md:mt-0" dir="rtl">
+           {/* Hidden file input for re-uploading */}
+          <input 
+            type="file" 
+            ref={fileInputRef} 
+            className="hidden" 
+            accept="audio/*,video/*,.txt,.csv,.md,.docx"
+            onChange={(e) => {
+               if (e.target.files && e.target.files.length > 0) {
+                onFileUpload(e.target.files[0]);
+}
+            }}
+          />
+
+          {item.status === 'processing' && (
+            <div className="flex items-center gap-1 md:gap-1.5">
+              <div className="flex items-center gap-0.5 md:gap-1 text-blue-600 bg-blue-50 px-1 md:px-1.5 py-0.5 rounded md:rounded-md">
+                <Loader2 size={10} className="md:w-3 md:h-3 animate-spin" />
+                 <span className="text-[8px] md:text-[10px] font-medium">
+                  {item.statusMsg || 'מעבד...'}
+                  {item.totalChunks && item.processedChunks ? (
+                    ` (מקטע ${item.processedChunks.filter(Boolean).length} מתוך ${item.totalChunks})`
+                   ) : (
+                    item.originalWordCount && item.resultWordCount > 0 ? ` (${Math.min(100, Math.round((item.resultWordCount / item.originalWordCount) * 100))}%)` : ''
+                  )}
+                </span>
+              </div>
+              <button
+                 onClick={(e) => { e.stopPropagation(); onAbort(); }}
+                className="text-[8px] md:text-[10px] font-medium text-red-600 bg-red-50 hover:bg-red-100 px-1 md:px-1.5 py-0.5 rounded md:rounded-md transition-colors border border-red-100"
+                title="עצור עיבוד"
+              >
+                עצור עיבוד
+               </button>
+            </div>
+          )}
+          {item.status === 'idle' && (
+            <div className="flex items-center gap-1 md:gap-1.5">
+              <div className="flex items-center gap-0.5 md:gap-1 text-slate-600 bg-sky-50 px-1 md:px-1.5 py-0.5 rounded md:rounded-md">
+                 <span className="text-[8px] md:text-[10px] font-medium">ממתין</span>
+              </div>
+              {isMissingFile ?
+(
+                <div className="flex items-center gap-1 md:gap-1.5">
+                  <button 
+                    onClick={(e) => { e.stopPropagation(); fileInputRef.current?.click(); }}
+                    className="text-[8px] md:text-[10px] font-medium text-white bg-blue-500 hover:bg-blue-600 px-1 md:px-1.5 py-0.5 rounded md:rounded-md transition-colors flex items-center gap-0.5 md:gap-1 
+shadow-sm"
+                    title="העלה קובץ מחדש"
+                  >
+                    <Upload size={10} className="md:w-3 md:h-3" /> העלה קובץ
+                  </button>
+                   {item.originalText && (
+                    <button 
+                      onClick={(e) => { e.stopPropagation(); onReprocessText(); }}
+                      className="text-[8px] md:text-[10px] font-medium text-blue-700 bg-blue-100 hover:bg-blue-200 px-1 md:px-1.5 py-0.5 rounded md:rounded-md transition-colors flex items-center gap-0.5 md:gap-1 shadow-sm"
+                       title="עבד מחדש את הטקסט הקיים (מהיר יותר)"
+                    >
+                      <RefreshCw size={10} className="md:w-3 md:h-3" /> עבד טקסט מחדש
+                    </button>
+                   )}
+                </div>
+              ) : (
+                <button 
+                  onClick={(e) => { e.stopPropagation();
+onRetry(); }}
+                  className="text-[8px] md:text-[10px] font-medium text-white bg-blue-500 hover:bg-blue-600 px-1 md:px-1.5 py-0.5 rounded md:rounded-md transition-colors flex items-center gap-0.5 md:gap-1 shadow-sm"
+                >
+                  <Play size={10} className="md:w-3 md:h-3" /> התחל
+                </button>
+               )}
+            </div>
+          )}
+          {item.status === 'error' && (
+            <div className="flex items-center gap-1 md:gap-1.5">
+              <div className="flex items-center gap-0.5 md:gap-1 text-red-600 bg-red-50 px-1 md:px-1.5 py-0.5 rounded md:rounded-md">
+                <span className="text-[8px] md:text-[10px] 
+font-medium">שגיאה</span>
+              </div>
+              {isMissingFile ? (
+                <div className="flex items-center gap-1 md:gap-1.5">
+                  <button 
+                    onClick={(e) => { e.stopPropagation(); fileInputRef.current?.click(); }}
+                     className="text-[8px] md:text-[10px] font-medium text-white bg-blue-500 hover:bg-blue-600 px-1 md:px-1.5 py-0.5 rounded md:rounded-md transition-colors flex items-center gap-0.5 md:gap-1 shadow-sm"
+                    title="העלה קובץ מחדש"
+                  >
+                    <Upload size={10} className="md:w-3 md:h-3" /> העלה קובץ
+                   </button>
+                  {item.originalText && (
+                    <button 
+                      onClick={(e) => { e.stopPropagation();
+onReprocessText(); }}
+                      className="text-[8px] md:text-[10px] font-medium text-blue-700 bg-blue-100 hover:bg-blue-200 px-1 md:px-1.5 py-0.5 rounded md:rounded-md transition-colors flex items-center gap-0.5 md:gap-1 shadow-sm"
+                      title="עבד מחדש את הטקסט הקיים (מהיר יותר)"
+                    >
+                       <RefreshCw size={10} className="md:w-3 md:h-3" /> עבד טקסט מחדש
+                    </button>
+                  )}
+                </div>
+              ) : (
+                 <>
+                  {item.resultText && (
+                    <button 
+                      onClick={(e) => { e.stopPropagation(); onContinue(); }}
+                      className="text-[8px] md:text-[10px] font-medium text-white bg-blue-500 hover:bg-blue-600 px-1 md:px-1.5 
+py-0.5 rounded md:rounded-md transition-colors flex items-center gap-0.5 md:gap-1 shadow-sm"
+                      title="המשך תמלול מהנקודה שהופסקה"
+                    >
+                      <Play size={10} className="md:w-3 md:h-3" /> המשך תמלול
+                     </button>
+                  )}
+                  <button 
+                    onClick={(e) => { e.stopPropagation();
+onRetry(); }}
+                    className="text-[8px] md:text-[10px] font-medium text-white bg-red-500 hover:bg-red-600 px-1 md:px-1.5 py-0.5 rounded md:rounded-md transition-colors flex items-center gap-0.5 md:gap-1 shadow-sm"
+                    title={item.inputType === 'file' && !isAudio && !isVideo ?
+"נסה שוב לעבד את המקטעים החסרים" : "נסה שוב"}
+                  >
+                    <RefreshCw size={10} className="md:w-3 md:h-3" /> {item.inputType === 'file' && !isAudio && !isVideo ?
+"השלם מקטעים" : "נסה שוב"}
+                  </button>
+                  <button 
+                    onClick={(e) => { e.stopPropagation();
+onRestart(); }}
+                    className="text-[8px] md:text-[10px] font-medium text-slate-600 bg-sky-50 hover:bg-slate-100 px-1 md:px-1.5 py-0.5 rounded md:rounded-md transition-colors flex items-center gap-0.5 md:gap-1 shadow-sm"
+                    title="התחל מחדש מההתחלה (כולל חילוץ טקסט)"
+                  >
+                    <RefreshCw size={10} className="md:w-3 md:h-3" /> התחל מחדש
+                  </button>
+                  {item.originalText && (
+                    <button 
+                      onClick={(e) => { e.stopPropagation(); onReprocessText(); }}
+                       className="text-[8px] md:text-[10px] font-medium text-blue-700 bg-blue-100 hover:bg-blue-200 px-1 md:px-1.5 py-0.5 rounded md:rounded-md transition-colors flex items-center gap-0.5 md:gap-1 shadow-sm"
+                      title="עבד מחדש את הטקסט הקיים (מהיר יותר)"
+                    >
+                      <RefreshCw size={10} className="md:w-3 md:h-3" /> עבד טקסט מחדש
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+          
+          {item.status === 'completed' && (
+            isMissingFile ?
+(
+              <div className="flex items-center gap-1 md:gap-1.5">
+                <button 
+                  onClick={(e) => { e.stopPropagation(); fileInputRef.current?.click(); }}
+                  className="text-[8px] md:text-[10px] font-medium text-white bg-blue-500 hover:bg-blue-600 px-1 md:px-1.5 py-0.5 rounded md:rounded-md transition-colors flex items-center gap-0.5 md:gap-1 shadow-sm"
+                   title="העלה קובץ מחדש"
+                >
+                  <Upload size={10} className="md:w-3 md:h-3" /> העלה קובץ
+                </button>
+                {item.originalText && (
+                   <button 
+                    onClick={(e) => { e.stopPropagation(); onReprocessText(); }}
+                    className="text-[8px] md:text-[10px] font-medium text-blue-700 bg-blue-100 hover:bg-blue-200 px-1 md:px-1.5 py-0.5 rounded md:rounded-md transition-colors flex items-center gap-0.5 md:gap-1 shadow-sm"
+                    title="עבד מחדש את הטקסט הקיים (מהיר יותר)"
+                   >
+                    <RefreshCw size={10} className="md:w-3 md:h-3" /> עבד טקסט מחדש
+                  </button>
+                )}
+              </div>
+            ) : (
+               <div className="flex items-center gap-1 md:gap-1.5">
+                <button 
+                  onClick={(e) => { e.stopPropagation();
+onContinue(); }}
+                  className="text-[8px] md:text-[10px] font-medium text-white bg-blue-500 hover:bg-blue-600 px-1 md:px-1.5 py-0.5 rounded md:rounded-md transition-colors flex items-center gap-0.5 md:gap-1 shadow-sm"
+                  title="המשך תמלול מהנקודה שהופסקה"
+                >
+                  <Play size={10} className="md:w-3 md:h-3" /> המשך תמלול
+                 </button>
+                <button 
+                  onClick={(e) => { e.stopPropagation();
+onRestart(); }}
+                  className="text-[8px] md:text-[10px] font-medium text-slate-600 bg-sky-50 hover:bg-slate-100 px-1 md:px-1.5 py-0.5 rounded md:rounded-md transition-colors flex items-center gap-0.5 md:gap-1 shadow-sm"
+                  title="תמלל שוב מההתחלה (כולל חילוץ טקסט)"
+                >
+                  <RefreshCw size={10} className="md:w-3 md:h-3" /> תמלל מהקובץ
+                 </button>
+                {item.originalText && (
+                  <button 
+                    onClick={(e) => { e.stopPropagation(); onReprocessText(); }}
+                    className="text-[8px] md:text-[10px] font-medium text-blue-700 
+bg-blue-100 hover:bg-blue-200 px-1 md:px-1.5 py-0.5 rounded md:rounded-md transition-colors flex items-center gap-0.5 md:gap-1 shadow-sm"
+                    title="עבד מחדש את הטקסט הקיים (מהיר יותר)"
+                  >
+                    <RefreshCw size={10} className="md:w-3 md:h-3" /> עבד טקסט מחדש
+                   </button>
+                )}
+              </div>
+            )
+          )}
+          
+          {(item.status === 'processing' ||
+item.elapsedTime > 0) && (
+            <div className="bg-blue-50 px-1 md:px-1.5 py-0.5 rounded md:rounded-md border border-blue-100 text-center flex items-center gap-0.5 md:gap-1">
+              <Clock size={10} className="md:w-3 md:h-3 text-blue-500" />
+              <span className="text-[8px] md:text-[10px] font-bold text-blue-800">{formatTime(item.elapsedTime)}</span>
+            </div>
+          )}
+          
+          {item.originalWordCount !== null && (
+            <div className="bg-sky-50 px-1 md:px-1.5 py-0.5 rounded md:rounded-md border border-slate-200 text-center flex items-center gap-0.5 md:gap-1">
+              <span className="text-[7px] md:text-[9px] text-slate-500 font-medium uppercase tracking-wider">מקור:</span>
+              <span className="text-[8px] md:text-[10px] font-bold text-slate-800">{item.originalWordCount.toLocaleString()}</span>
+            </div>
+          )}
+           <div className={`px-1 md:px-1.5 py-0.5 rounded md:rounded-md border text-center flex items-center gap-0.5 md:gap-1 ${
+            item.originalWordCount !== null && item.resultWordCount < item.originalWordCount * 0.87 
+              ?
+'bg-red-50 border-red-200' 
+              : 'bg-blue-50 border-blue-100'
+          }`}>
+            <span className={`text-[7px] md:text-[9px] font-medium uppercase tracking-wider ${
+              item.originalWordCount !== null && item.resultWordCount < item.originalWordCount * 0.87 
+                ?
+'text-red-600' 
+                : 'text-blue-600'
+            }`}>תוצאה:</span>
+            <span className={`text-[8px] md:text-[10px] font-bold ${
+              item.originalWordCount !== null && item.resultWordCount < item.originalWordCount * 0.87 
+                ?
+'text-red-800' 
+                : 'text-blue-800'
+            }`}>{item.resultWordCount.toLocaleString()}</span>
+          </div>
+        </div>
+      </div>
+
+      {/* Full-width Progress Bar */}
+      {item.status === 'processing' && (
+        <div className="w-full h-1.5 bg-sky-50 overflow-hidden relative">
+          {item.totalChunks && item.processedChunks 
+? (
+            <div 
+              className="h-full bg-blue-500 transition-all duration-500" 
+              style={{ width: `${(item.processedChunks.filter(Boolean).length / item.totalChunks) * 100}%` }}
+            />
+          ) : item.originalWordCount && item.resultWordCount > 0 ? (
+            <div 
+               className="h-full bg-blue-500 transition-all duration-500" 
+              style={{ width: `${Math.min(100, (item.resultWordCount / item.originalWordCount) * 100)}%` }}
+            />
+          ) : (
+            <div className="h-full bg-blue-500/50 w-1/3 animate-[pulse_2s_ease-in-out_infinite] rounded-full absolute" style={{ animation: 'slide 2s infinite linear' }} />
+          )}
+           <style>{`
+            @keyframes slide {
+              0% { left: -33%;
+}
+              100% { left: 100%;
+}
+            }
+          `}</style>
+        </div>
+      )}
+
+      {/* Card Body (Expanded) */}
+      <AnimatePresence>
+        {item.isExpanded && (
+          <motion.div 
+            initial={{ height: 0, opacity: 0 }}
+             animate={{ height: "auto", opacity: 1 }}
+            exit={{ height: 0, opacity: 0 }}
+            transition={{ duration: 0.3, ease: "easeInOut" }}
+            className="overflow-hidden"
+          >
+            <div className="p-2 md:p-4 bg-slate-50/50 space-y-2 md:space-y-4">
+              {item.error && (
+                 <div className="mb-2 md:mb-4 p-2 md:p-4 bg-red-50 text-red-700 rounded-lg md:rounded-xl border border-red-100 text-xs md:text-sm" dir="rtl">
+                  {item.error}
+                </div>
+              )}
+
+          {/* Transcription Type & Speaker Names Input (Only show if not processing) */}
+            {item.status !== 'processing' && (
+            <div className="bg-white p-2 md:p-4 rounded-lg md:rounded-xl border border-slate-200 shadow-sm space-y-3 md:space-y-4" dir="rtl">
+              <div>
+                <label className="block text-[10px] md:text-sm font-medium text-slate-700 mb-1 md:mb-2">סוג תמלול (לעיבוד חוזר או התחלה)</label>
+                <div className="flex flex-wrap gap-2">
+                    <button
+                    onClick={() => onUpdateTranscriptionType('lesson')}
+                    className={`px-3 py-1.5 rounded-lg text-xs md:text-sm font-medium transition-colors flex items-center gap-1.5 ${(!item.transcriptionType ||
+item.transcriptionType === 'lesson') ? 'bg-blue-100 text-blue-800 border border-blue-200' : 'bg-slate-50 text-slate-600 border border-slate-200 hover:bg-sky-50'}`}
+                  >
+                    <BookOpen size={14} /> שיעור תורני
+                  </button>
+                  <button
+                     onClick={() => onUpdateTranscriptionType('conversation')}
+                    className={`px-3 py-1.5 rounded-lg text-xs md:text-sm font-medium transition-colors flex items-center gap-1.5 ${item.transcriptionType === 'conversation' ?
+'bg-blue-100 text-blue-800 border border-blue-200' : 'bg-slate-50 text-slate-600 border border-slate-200 hover:bg-sky-50'}`}
+                  >
+                    <Users size={14} /> שיחה / ראיון
+                  </button>
+                  <button
+                     onClick={() => onUpdateTranscriptionType('song')}
+                    className={`px-3 py-1.5 rounded-lg text-xs md:text-sm font-medium transition-colors flex items-center gap-1.5 ${item.transcriptionType === 'song' ?
+'bg-blue-100 text-blue-800 border border-blue-200' : 'bg-slate-50 text-slate-600 border border-slate-200 hover:bg-sky-50'}`}
+                  >
+                    <Music size={14} /> שיר / מוזיקה
+                  </button>
+                  <button
+                     onClick={() => onUpdateTranscriptionType('story')}
+                    className={`px-3 py-1.5 rounded-lg text-xs md:text-sm font-medium transition-colors flex items-center gap-1.5 ${item.transcriptionType === 'story' ?
+'bg-blue-100 text-blue-800 border border-blue-200' : 'bg-slate-50 text-slate-600 border border-slate-200 hover:bg-sky-50'}`}
+                  >
+                    <Sparkles size={14} /> סיפור ילדים
+                  </button>
+                  <button
+                     onClick={() => onUpdateTranscriptionType('custom')}
+                    className={`px-3 py-1.5 rounded-lg text-xs md:text-sm font-medium transition-colors flex items-center gap-1.5 ${item.transcriptionType === 'custom' ?
+'bg-blue-100 text-blue-800 border border-blue-200' : 'bg-slate-50 text-slate-600 border border-slate-200 hover:bg-sky-50'}`}
+                  >
+                    <Settings size={14} /> מותאם אישית
+                  </button>
+                </div>
+              </div>
+               
+              {item.transcriptionType === 'custom' && (
+                <div className="space-y-3">
+                  <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 flex gap-2 items-start">
+                    <AlertTriangle size={16} className="text-amber-600 shrink-0 mt-0.5" />
+                     <p className="text-xs text-amber-800 leading-relaxed">
+                      <strong>שים לב!</strong> שימוש בשדה זה יגרום למערכת להתעלם לחלוטין מכל ההגדרות וההוראות המובנות שלנו. התמלול יתבצע אך ורק לפי ההוראות שתכתוב כאן.
+                    </p>
+                   </div>
+                  <div className="space-y-1.5">
+                    <label className="block text-[10px] md:text-sm font-medium text-slate-700 mb-1 md:mb-2">הוראות למערכת</label>
+                    <textarea 
+                      value={item.customPrompt ||
+''}
+                      onChange={(e) => onUpdateCustomPrompt(e.target.value)}
+                      placeholder="כתוב כאן את ההוראות שלך למערכת... למשל: 'תמלל מילה במילה, חלק לפסקאות קצרות, התעלם משיעולים...'"
+                      className="w-full p-3 rounded-lg border border-slate-200 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none min-h-[120px] resize-y text-sm"
+                      />
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="space-y-1.5">
+                      <label className="text-sm font-medium text-slate-700">שם הדובר 
+(אופציונלי)</label>
+                      <input 
+                        type="text" 
+                        value={item.lessonSpeaker ||
+''}
+                        onChange={(e) => onUpdateLessonSpeaker(e.target.value)}
+                        placeholder="יופיע בכותרת"
+                        className="w-full p-2.5 rounded-lg border border-slate-200 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none text-sm"
+                       />
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="text-sm font-medium text-slate-700">נושא (אופציונלי)</label>
+                      <input 
+                         type="text" 
+                        value={item.lessonTopic ||
+''}
+                        onChange={(e) => onUpdateLessonTopic(e.target.value)}
+                        placeholder="יופיע בכותרת"
+                        className="w-full p-2.5 rounded-lg border border-slate-200 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none text-sm"
+                       />
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {item.transcriptionType === 'lesson' && (
+                 <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1.5">
+                    <label className="text-sm font-medium text-slate-700">שם מוסר השיעור (יופיע בכותרת)</label>
+                    <input 
+                      type="text" 
+                      value={item.lessonSpeaker || ''}
+                      onChange={(e) => onUpdateLessonSpeaker(e.target.value)}
+                      placeholder="לדוגמה: הרב יצחק יוסף"
+                      className="w-full p-2.5 rounded-lg border 
+border-slate-200 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none text-sm"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="text-sm font-medium text-slate-700">נושא השיעור (יופיע בכותרת)</label>
+                     <input 
+                      type="text" 
+                      value={item.lessonTopic ||
+''}
+                      onChange={(e) => onUpdateLessonTopic(e.target.value)}
+                      placeholder="לדוגמה: הלכות שבת"
+                      className="w-full p-2.5 rounded-lg border border-slate-200 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none text-sm"
+                    />
+                   </div>
+                </div>
+              )}
+
+              {item.transcriptionType !== 'custom' && item.transcriptionType !== 'lesson' && (
+                <div>
+                   <label className="block text-[10px] md:text-sm font-medium text-slate-700 mb-1 md:mb-2">שמות הדוברים (אופציונלי)</label>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 md:gap-3">
+                    {[0, 1, 2].map((index) => (
+                      <input
+                         key={index}
+                        type="text"
+                        value={item.speakerNames?.[index] || ''}
+                        onChange={(e) => {
+                           const newNames = [...(item.speakerNames || ['', '', ''])];
+                          newNames[index] = e.target.value;
+                          onUpdateSpeakerNames(newNames);
+}}
+                        placeholder={`דובר ${index + 1}`}
+                        className="w-full p-1.5 md:p-2.5 text-xs md:text-sm rounded md:rounded-lg border border-slate-200 bg-slate-50 focus:bg-white focus:ring-2 focus:ring-blue-500 focus:border-blue-500 transition-all text-slate-800 placeholder:text-slate-400"
+                      />
+                     ))}
+                  </div>
+                </div>
+              )}
+              <p className="text-[9px] md:text-xs text-slate-500 mt-1 md:mt-2">עדכן את הסוג וההגדרות ולחץ על "התחל מחדש" או "התחל" כדי להשתמש בהם.</p>
+             </div>
+          )}
+
+          {/* Media Player */}
+          {mediaUrl && (
+            <div className="bg-white p-2 md:p-4 rounded-lg md:rounded-xl border border-slate-200 shadow-sm" dir="rtl">
+              <div className="flex items-center gap-1.5 md:gap-2 mb-2 md:mb-3 text-slate-700 font-bold text-xs md:text-base">
+                {isAudio ? <Music size={14} 
+className="md:w-[18px] md:h-[18px] text-blue-500" /> : <Video size={14} className="md:w-[18px] md:h-[18px] text-blue-500" />}
+                <span>נגן מדיה: {item.title}</span>
+              </div>
+              {isAudio ?
+(
+                <audio src={mediaUrl} controls className="w-full h-8 md:h-10" />
+              ) : (
+                <video src={mediaUrl} controls className="w-full max-h-[300px] md:max-h-[400px] rounded-lg bg-black" />
+              )}
+            </div>
+          )}
+           
+          <div className="flex items-center justify-between gap-2 md:gap-4" dir="rtl">
+            <div className="flex items-center gap-1.5 md:gap-2">
+              {hasOriginalText && (
+                <button
+                  onClick={() => setIsSplitView(!isSplitView)}
+                   className={`flex items-center gap-1 md:gap-2 px-2 md:px-3 py-1 md:py-1.5 text-xs md:text-sm font-medium rounded md:rounded-lg border transition-colors shadow-sm ${
+                    isSplitView 
+                      ? 'bg-blue-100 text-blue-800 border-blue-200' 
+                      : 'bg-white text-slate-600 border-slate-200 hover:bg-sky-50'
+                   }`}
+                >
+                  <Columns size={12} className="md:w-4 md:h-4" />
+                  {isSplitView ?
+"תצוגה רגילה" : "תצוגה חצויה"}
+                </button>
+              )}
+
+              {item.resultText && item.status !== 'processing' && !isMissingFile && (
+                <button
+                  onClick={(e) => { e.stopPropagation(); onContinue(); }}
+                   className="flex items-center gap-1 md:gap-2 px-2 md:px-3 py-1 md:py-1.5 text-xs md:text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 rounded md:rounded-lg shadow-sm transition-colors"
+                  title="המשך את התמלול מהנקודה האחרונה"
+                >
+                  <Play size={12} className="md:w-4 md:h-4" />
+                   המשך תמלול
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className={`grid gap-4 ${isSplitView ?
+'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1'}`} dir="rtl">
+            {/* Original Column */}
+            {isSplitView && (
+              <div className="lg:order-1 relative group">
+                <div className="flex justify-between items-center mb-1 md:mb-2">
+                  <div className="text-[10px] md:text-xs font-bold text-slate-400 text-right uppercase tracking-wider">טקסט מקורי</div>
+                  {originalText && (
+                    <button
+                      onClick={() => handleCopy(originalText, 'original')}
+                      className="text-slate-400 hover:text-blue-600 transition-colors flex items-center gap-1 text-[10px] md:text-xs font-medium"
+                       title="העתק טקסט מקורי"
+                    >
+                      {copiedOriginal ? <Check size={12} className="md:w-3.5 md:h-3.5 text-blue-600" /> : <Copy size={12} className="md:w-3.5 md:h-3.5" />}
+                      {copiedOriginal ? "הועתק" : "העתק"}
+                   </button>
+                  )}
+                </div>
+                <div 
+                  className="w-full min-h-[200px] md:min-h-[300px] max-h-[400px] md:max-h-[600px] overflow-y-auto p-4 md:p-8 rounded-2xl border border-slate-200 bg-slate-50 text-slate-600 whitespace-pre-wrap 
+leading-loose text-sm md:text-lg max-w-4xl mx-auto font-assistant"
+                  dir="rtl"
+                >
+                  {originalText ?
+renderHighlightedText(originalText, highlightText) : "טוען טקסט מקורי..."}
+                </div>
+              </div>
+            )}
+
+            {/* Result Column */}
+            <div className={`${isSplitView ?
+'lg:order-2' : ''} relative group`}>
+              {isSplitView && (
+                <div className="flex justify-between items-center mb-1 md:mb-2">
+                  <div className="text-[10px] md:text-xs font-bold text-slate-400 text-right uppercase tracking-wider">תוצאה מעובדת</div>
+                  {item.resultText && (
+                     <button
+                      onClick={() => handleCopy(item.resultText, 'result')}
+                      className="text-slate-400 hover:text-blue-600 transition-colors flex items-center gap-1 text-[10px] md:text-xs font-medium"
+                      title="העתק תוצאה"
+                     >
+                      {copiedResult ? <Check size={12} className="md:w-3.5 md:h-3.5 text-blue-600" /> : <Copy size={12} className="md:w-3.5 md:h-3.5" />}
+                      {copiedResult ? "הועתק" : "העתק"}
+                    </button>
+                  )}
+                </div>
+              )}
+              {!isSplitView && item.resultText && (
+                <div className="absolute top-2 md:top-4 left-2 md:left-4 z-10 opacity-0 group-hover:opacity-100 transition-opacity">
+                  <button
+                     onClick={() => handleCopy(item.resultText, 'result')}
+                    className="flex items-center gap-1 md:gap-2 px-2 md:px-3 py-1 md:py-1.5 text-xs md:text-sm font-medium text-slate-600 bg-white hover:bg-slate-50 rounded md:rounded-lg border border-slate-200 shadow-sm transition-colors"
+                    title="העתק טקסט"
+                  >
+                     {copiedResult ?
+<Check size={14} className="md:w-4 md:h-4 text-blue-600" /> : <Copy size={14} className="md:w-4 md:h-4" />}
+                    {copiedResult ?
+"הועתק" : "העתק"}
+                  </button>
+                </div>
+              )}
+              {item.status === 'completed' && item.resultText ?
+(
+                <textarea
+                  value={item.resultText}
+                  onChange={(e) => onEdit(e.target.value)}
+                  onSelect={handleTextareaSelect}
+                  onClick={handleTextareaSelect}
+                   onKeyUp={handleTextareaSelect}
+                  className="w-full min-h-[200px] md:min-h-[300px] max-h-[400px] md:max-h-[600px] p-4 md:p-8 rounded-2xl border border-slate-200 bg-white text-slate-800 whitespace-pre-wrap leading-loose resize-y focus:ring-2 focus:ring-blue-500 focus:border-blue-500 transition-all outline-none text-sm md:text-lg max-w-4xl mx-auto block font-assistant shadow-sm"
+                  dir="rtl"
+                  placeholder="ניתן לערוך את הטקסט כאן..."
+                 />
+              ) : (
+                <div 
+                  className="w-full min-h-[150px] md:min-h-[200px] max-h-[300px] md:max-h-[500px] overflow-y-auto p-4 md:p-8 rounded-2xl border border-slate-200 bg-white text-slate-800 whitespace-pre-wrap leading-loose text-sm md:text-lg max-w-4xl mx-auto font-assistant shadow-sm"
+                  dir="rtl"
+                 >
+                  {item.resultText ?
+(
+                    item.resultText
+                  ) : item.status === 'processing' ?
+(
+                    <div className="flex flex-col items-center justify-center h-full text-slate-400 gap-2 md:gap-3 py-8 md:py-12">
+                      <Loader2 className="animate-spin text-blue-500 w-6 h-6 md:w-8 md:h-8" />
+                      <p className="text-xs md:text-base">{item.statusMsg || "מעבד נתונים..."}</p>
+                     </div>
+                  ) : (
+                    <div className="text-slate-400 text-center py-8 md:py-12 text-xs md:text-base">אין תוכן להצגה</div>
+                  )}
+                </div>
+               )}
+            </div>
+          </div>
+          </div>
+        </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+}

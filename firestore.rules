@@ -1,0 +1,420 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Helper Functions
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isDocOwner() {
+      return isAuthenticated() && request.auth.uid == resource.data.uid;
+    }
+
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) || request.resource.data.uid == request.auth.uid;
+    }
+
+    function uidNotModified() {
+      return !('uid' in request.resource.data) || request.resource.data.uid == resource.data.uid;
+    }
+
+    function sameUserPath(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function hasOnlyKeys(data, allowed) {
+      return data.keys().hasOnly(allowed);
+    }
+
+    function hasAllKeys(data, required) {
+      return data.keys().hasAll(required);
+    }
+
+    function optionalString(data, key, maxSize) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxSize);
+    }
+
+    function optionalNumber(data, key) {
+      return !(key in data) || data[key] is number;
+    }
+
+    function optionalBoolean(data, key) {
+      return !(key in data) || data[key] is bool;
+    }
+
+    function optionalTimestamp(data, key) {
+      return !(key in data) || data[key] is timestamp;
+    }
+
+    function optionalMap(data, key) {
+      return !(key in data) || data[key] is map;
+    }
+
+    function optionalList(data, key) {
+      return !(key in data) || data[key] is list;
+    }
+
+    // Domain Validators
+    function isValidTranscription(data) {
+      return data.id is string && data.id.size() > 0 &&
+             data.uid is string && data.uid.size() > 0 &&
+             data.date is number &&
+             data.title is string && data.title.size() < 500 &&
+             data.status in ['idle', 'processing', 'completed', 'error'] &&
+             data.resultText is string && data.resultText.size() < 1000000;
+    }
+
+    function isValidFolder(data) {
+      return data.id is string && data.id.size() > 0 &&
+             data.uid is string && data.uid.size() > 0 &&
+             data.name is string && data.name.size() > 0 && data.name.size() < 100;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return hasOnlyKeys(data, [
+               'uid',
+               'displayName',
+               'email',
+               'plan',
+               'createdAt',
+               'updatedAt',
+               'lastSeenAt',
+               'quota',
+               'settings'
+             ]) &&
+             hasAllKeys(data, ['uid', 'createdAt', 'updatedAt']) &&
+             data.uid == userId &&
+             optionalString(data, 'displayName', 200) &&
+             optionalString(data, 'email', 320) &&
+             optionalString(data, 'plan', 50) &&
+             optionalTimestamp(data, 'createdAt') &&
+             optionalTimestamp(data, 'updatedAt') &&
+             optionalTimestamp(data, 'lastSeenAt') &&
+             optionalMap(data, 'quota') &&
+             optionalMap(data, 'settings');
+    }
+
+    function isValidJobStatus(status) {
+      return status in ['uploading', 'uploaded', 'queued', 'chunking', 'transcribing', 'stitching', 'processing', 'completed', 'error', 'cancelled'];
+    }
+
+    function isValidChunkStatus(status) {
+      return status in ['pending', 'queued', 'processing', 'completed', 'error', 'skipped'];
+    }
+
+    function hasAllowedJobKeys(data) {
+      return hasOnlyKeys(data, [
+        'jobId',
+        'uid',
+        'status',
+        'title',
+        'folderId',
+        'folderName',
+        'sourceFileName',
+        'sourceContentType',
+        'sourceFileSize',
+        'storagePath',
+        'provider',
+        'providerModel',
+        'inputSource',
+        'transcriptionType',
+        'language',
+        'durationSec',
+        'totalChunks',
+        'completedChunks',
+        'failedChunks',
+        'chunkDurationSec',
+        'overlapSec',
+        'createdAt',
+        'updatedAt',
+        'uploadedAt',
+        'startedAt',
+        'completedAt',
+        'chunkingStartedAt',
+        'chunkingCompletedAt',
+        'stitchingStartedAt',
+        'stitchingCompletedAt',
+        'resultText',
+        'resultPreview',
+        'resultWordCount',
+        'resultStoragePath',
+        'rawTranscriptPath',
+        'finalTranscriptPath',
+        'stitchingWarnings',
+        'processingVersion',
+        'chunking',
+        'errorCode',
+        'errorMessage',
+        'retryCount',
+        'notificationState',
+        'clientPlatform',
+        'deviceId',
+        'processingLeaseOwner',
+        'processingLeaseExpiresAt',
+        'attemptId',
+        'metadata'
+      ]);
+    }
+
+    function isValidJobDocument(data, userId) {
+      return hasAllowedJobKeys(data) &&
+             hasAllKeys(data, [
+               'jobId',
+               'uid',
+               'status',
+               'sourceFileName',
+               'sourceContentType',
+               'sourceFileSize',
+               'storagePath',
+               'provider',
+               'createdAt',
+               'updatedAt',
+               'clientPlatform'
+             ]) &&
+             data.jobId is string && data.jobId.size() > 0 &&
+             data.uid == userId &&
+             isValidJobStatus(data.status) &&
+             data.sourceFileName is string && data.sourceFileName.size() > 0 && data.sourceFileName.size() <= 500 &&
+             data.sourceContentType is string && data.sourceContentType.size() > 0 && data.sourceContentType.size() <= 150 &&
+             data.sourceFileSize is number && data.sourceFileSize > 0 && data.sourceFileSize <= 524288000 &&
+             data.storagePath is string && data.storagePath.size() > 0 && data.storagePath.size() <= 1000 &&
+             data.provider is string && data.provider in ['gemini'] &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp &&
+             data.clientPlatform is string && data.clientPlatform in ['web', 'desktop-pwa', 'android', 'system'] &&
+             optionalString(data, 'title', 500) &&
+             optionalString(data, 'folderId', 120) &&
+             optionalString(data, 'folderName', 120) &&
+             optionalString(data, 'providerModel', 120) &&
+             optionalString(data, 'inputSource', 50) &&
+             optionalString(data, 'transcriptionType', 50) &&
+             optionalString(data, 'language', 35) &&
+             optionalNumber(data, 'durationSec') &&
+             optionalNumber(data, 'totalChunks') &&
+             optionalNumber(data, 'completedChunks') &&
+             optionalNumber(data, 'failedChunks') &&
+             optionalNumber(data, 'chunkDurationSec') &&
+             optionalNumber(data, 'overlapSec') &&
+             optionalTimestamp(data, 'uploadedAt') &&
+             optionalTimestamp(data, 'startedAt') &&
+             optionalTimestamp(data, 'completedAt') &&
+             optionalTimestamp(data, 'chunkingStartedAt') &&
+             optionalTimestamp(data, 'chunkingCompletedAt') &&
+             optionalTimestamp(data, 'stitchingStartedAt') &&
+             optionalTimestamp(data, 'stitchingCompletedAt') &&
+             optionalString(data, 'resultText', 950000) &&
+             optionalString(data, 'resultPreview', 20000) &&
+             optionalNumber(data, 'resultWordCount') &&
+             optionalString(data, 'resultStoragePath', 1000) &&
+             optionalString(data, 'rawTranscriptPath', 1000) &&
+             optionalString(data, 'finalTranscriptPath', 1000) &&
+             optionalList(data, 'stitchingWarnings') &&
+             optionalString(data, 'processingVersion', 50) &&
+             optionalMap(data, 'chunking') &&
+             optionalString(data, 'errorCode', 100) &&
+             optionalString(data, 'errorMessage', 4000) &&
+             optionalNumber(data, 'retryCount') &&
+             optionalString(data, 'notificationState', 50) &&
+             optionalString(data, 'deviceId', 200) &&
+             optionalString(data, 'processingLeaseOwner', 200) &&
+             optionalTimestamp(data, 'processingLeaseExpiresAt') &&
+             optionalString(data, 'attemptId', 200) &&
+             optionalMap(data, 'metadata');
+    }
+
+    function isClientJobCreate(data, userId) {
+      return data.uid == userId &&
+             data.status == 'uploading' &&
+             !('resultText' in data) &&
+             !('resultPreview' in data) &&
+             !('resultStoragePath' in data) &&
+             !('rawTranscriptPath' in data) &&
+             !('finalTranscriptPath' in data) &&
+             !('startedAt' in data) &&
+             !('completedAt' in data) &&
+             !('chunkingStartedAt' in data) &&
+             !('chunkingCompletedAt' in data) &&
+             !('stitchingStartedAt' in data) &&
+             !('stitchingCompletedAt' in data) &&
+             !('totalChunks' in data) &&
+             !('completedChunks' in data) &&
+             !('failedChunks' in data) &&
+             !('chunkDurationSec' in data) &&
+             !('overlapSec' in data) &&
+             !('stitchingWarnings' in data) &&
+             !('processingVersion' in data) &&
+             !('chunking' in data) &&
+             !('errorCode' in data) &&
+             !('errorMessage' in data) &&
+             !('retryCount' in data) &&
+             !('processingLeaseOwner' in data) &&
+             !('processingLeaseExpiresAt' in data) &&
+             !('attemptId' in data);
+    }
+
+    function isValidChunkDocument(data, userId, jobId) {
+      return hasOnlyKeys(data, [
+               'chunkId',
+               'jobId',
+               'uid',
+               'chunkIndex',
+               'storagePath',
+               'fileName',
+               'startSec',
+               'endSec',
+               'durationSec',
+               'overlapLeadSec',
+               'overlapTailSec',
+               'contentType',
+               'sizeBytes',
+               'status',
+               'transcriptText',
+               'transcriptModel',
+               'transcriptPromptVersion',
+               'rawTextPath',
+               'cleanTextPath',
+               'rawWordCount',
+               'cleanWordCount',
+               'retryCount',
+               'validationFlags',
+               'errorCode',
+               'errorMessage',
+               'createdAt',
+               'updatedAt',
+               'startedAt',
+               'completedAt',
+               'metadata'
+             ]) &&
+             hasAllKeys(data, [
+               'chunkId',
+               'jobId',
+               'uid',
+               'chunkIndex',
+               'storagePath',
+               'fileName',
+               'startSec',
+               'endSec',
+               'durationSec',
+               'overlapLeadSec',
+               'overlapTailSec',
+               'contentType',
+               'status',
+               'createdAt',
+               'updatedAt'
+             ]) &&
+             data.chunkId is string && data.chunkId.size() > 0 &&
+             data.jobId == jobId &&
+             data.uid == userId &&
+             data.chunkIndex is number && data.chunkIndex >= 0 &&
+             data.storagePath is string && data.storagePath.size() > 0 && data.storagePath.size() <= 1000 &&
+             data.fileName is string && data.fileName.size() > 0 && data.fileName.size() <= 255 &&
+             data.startSec is number && data.startSec >= 0 &&
+             data.endSec is number && data.endSec > data.startSec &&
+             data.durationSec is number && data.durationSec > 0 &&
+             data.overlapLeadSec is number && data.overlapLeadSec >= 0 &&
+             data.overlapTailSec is number && data.overlapTailSec >= 0 &&
+             data.contentType is string && data.contentType.size() > 0 && data.contentType.size() <= 150 &&
+             isValidChunkStatus(data.status) &&
+             optionalNumber(data, 'sizeBytes') &&
+             optionalString(data, 'transcriptText', 300000) &&
+             optionalString(data, 'transcriptModel', 120) &&
+             optionalString(data, 'transcriptPromptVersion', 120) &&
+             optionalString(data, 'rawTextPath', 1000) &&
+             optionalString(data, 'cleanTextPath', 1000) &&
+             optionalNumber(data, 'rawWordCount') &&
+             optionalNumber(data, 'cleanWordCount') &&
+             optionalNumber(data, 'retryCount') &&
+             optionalList(data, 'validationFlags') &&
+             optionalString(data, 'errorCode', 100) &&
+             optionalString(data, 'errorMessage', 4000) &&
+             optionalTimestamp(data, 'createdAt') &&
+             optionalTimestamp(data, 'updatedAt') &&
+             optionalTimestamp(data, 'startedAt') &&
+             optionalTimestamp(data, 'completedAt') &&
+             optionalMap(data, 'metadata');
+    }
+
+    function isValidDeviceDocument(data, userId) {
+      return hasOnlyKeys(data, [
+               'deviceId',
+               'uid',
+               'platform',
+               'fcmToken',
+               'notificationEnabled',
+               'pwaInstalled',
+               'deviceLabel',
+               'appVersion',
+               'createdAt',
+               'updatedAt',
+               'lastSeenAt'
+             ]) &&
+             hasAllKeys(data, ['deviceId', 'uid', 'platform', 'createdAt', 'updatedAt']) &&
+             data.uid == userId &&
+             data.deviceId is string && data.deviceId.size() > 0 && data.deviceId.size() <= 200 &&
+             data.platform is string && data.platform in ['web', 'desktop-pwa', 'android'] &&
+             optionalString(data, 'fcmToken', 4096) &&
+             optionalBoolean(data, 'notificationEnabled') &&
+             optionalBoolean(data, 'pwaInstalled') &&
+             optionalString(data, 'deviceLabel', 200) &&
+             optionalString(data, 'appVersion', 50) &&
+             optionalTimestamp(data, 'createdAt') &&
+             optionalTimestamp(data, 'updatedAt') &&
+             optionalTimestamp(data, 'lastSeenAt');
+    }
+
+    // Rules
+    match /users/{userId} {
+      allow read: if isOwner(userId);
+      allow create: if isOwner(userId) && isValidUserProfile(request.resource.data, userId);
+      allow update: if isOwner(userId) && isValidUserProfile(request.resource.data, userId);
+
+      match /transcriptionJobs/{jobId} {
+        allow read: if sameUserPath(userId);
+        allow create: if sameUserPath(userId) &&
+                      isValidJobDocument(request.resource.data, userId) &&
+                      isClientJobCreate(request.resource.data, userId);
+        allow update, delete: if false;
+
+        match /chunks/{chunkId} {
+          allow read: if sameUserPath(userId) && isValidChunkDocument(resource.data, userId, jobId);
+          allow create, update, delete: if false;
+        }
+      }
+
+      match /devices/{deviceId} {
+        allow read, create, update, delete: if sameUserPath(userId) &&
+          (request.method == 'delete' || isValidDeviceDocument(request.resource.data, userId));
+      }
+
+      match /folders/{folderId} {
+        allow read: if sameUserPath(userId);
+        allow create: if sameUserPath(userId) && isValidFolder(request.resource.data) && request.resource.data.uid == userId;
+        allow update: if sameUserPath(userId) && isValidFolder(request.resource.data) && request.resource.data.uid == userId;
+        allow delete: if sameUserPath(userId);
+      }
+    }
+
+    match /transcriptions/{transcriptionId} {
+      allow read: if isDocOwner();
+      allow create: if isAuthenticated() && isValidTranscription(request.resource.data) && uidUnchanged();
+      allow update: if isDocOwner() && isValidTranscription(request.resource.data) && uidNotModified();
+      allow delete: if isDocOwner();
+    }
+
+    match /folders/{folderId} {
+      allow read: if isDocOwner();
+      allow create: if isAuthenticated() && isValidFolder(request.resource.data) && uidUnchanged();
+      allow update: if isDocOwner() && isValidFolder(request.resource.data) && uidNotModified();
+      allow delete: if isDocOwner();
+    }
+
+    // Default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
