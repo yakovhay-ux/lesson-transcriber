@@ -125,7 +125,7 @@ You will be provided with:
 [CORE RAW TEXT] - The raw transcript text that you MUST format and output.
 
 MANDATORY RULES:
-1. STRICT VERBATIM FIDELITY: You must keep every single word from the [CORE RAW TEXT] exactly as it is. Do not add, omit, or replace words. Do not skip repetitions.
+1. STRICT VERBATIM FIDELITY: DO NOT SUMMARIZE. PRESERVE EVERY SINGLE WORD. ONLY ADD PUNCTUATION AND PARAGRAPHS. You must keep every single word from the [CORE RAW TEXT] exactly as it is. Do not add, omit, or replace words. Do not skip repetitions.
 2. PUNCTUATION & PARAGRAPHS: Add proper commas, periods, and split the text into logical paragraphs to make it readable.
 3. ABSOLUTELY NO CONTEXT BLEED: The very first word of your output MUST correspond to the very first word of the [CORE RAW TEXT]. Do NOT output any words from the [PREVIOUS CONTEXT].
 4. NO SYSTEM PHRASES: Do not add titles, greetings, or notes. Start immediately with the formatted text.

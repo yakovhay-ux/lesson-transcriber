@@ -63,9 +63,14 @@ service cloud.firestore {
       return data.id is string && data.id.size() > 0 &&
              data.uid is string && data.uid.size() > 0 &&
              data.date is number &&
-             data.title is string && data.title.size() < 500 &&
+             data.title is string && data.title.size() < 2000 &&
              data.status in ['idle', 'processing', 'completed', 'error'] &&
-             data.resultText is string && data.resultText.size() < 1000000;
+             optionalString(data, 'resultText', 5000000) &&
+             optionalString(data, 'folder', 500) &&
+             optionalString(data, 'audioFileCache', 500) &&
+             optionalNumber(data, 'updatedAt') &&
+             optionalString(data, 'error', 1000) &&
+             optionalString(data, 'transcriptionType', 100);
     }
 
     function isValidFolder(data) {

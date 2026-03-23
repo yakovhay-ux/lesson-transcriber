@@ -127,9 +127,9 @@ const normalizeTranscriptWhitespace = (text: string) => text.replace(/\s+/gu, ' 
 
 const getSegmentLogLabel = (window: MediaSegmentWindow) => window.debugLabel || `chunk ${window.segmentIndex + 1}`;
 
-const getChunkWarningThreshold = (window: MediaSegmentWindow) => Math.max(100, Math.floor((window.durationSec / 60) * 95));
+const getChunkWarningThreshold = (window: MediaSegmentWindow) => Math.max(40, Math.floor((window.durationSec / 60) * 45));
 
-const getChunkRetryThreshold = (window: MediaSegmentWindow) => Math.max(75, Math.floor((window.durationSec / 60) * 70));
+const getChunkRetryThreshold = (window: MediaSegmentWindow) => Math.max(20, Math.floor((window.durationSec / 60) * 30));
 
 const appendRawText = (existingText: string, incomingText: string) => {
   const existing = normalizeTranscriptWhitespace(existingText);
@@ -832,7 +832,14 @@ async function generateContentWithRetry(
         if (onStatus) {
           const attempt = retries;
           const MAX_RETRIES = maxRetries;
-          onStatus(`תקלה זמנית מול שרת התמלול. ממתין ${delay / 1000} שניות (ניסיון ${attempt} מתוך ${MAX_RETRIES}). שגיאה: ${errorMsg}`);
+          const sanitizedErrorMsg = errorMsg.length > 50 ? errorMsg.substring(0, 50) + "..." : errorMsg;
+          if (errorMsg.includes("429") || errorMsg.includes("quota")) {
+            onStatus(`עומס זמני בשרת (Quota). עובר למודל גיבוי וממתין ${delay / 1000} שניות... (ניסיון ${attempt}/${MAX_RETRIES})`);
+          } else if (errorMsg.includes("503") || errorMsg.includes("overloaded")) {
+             onStatus(`השרת עמוס מעט. עובר למודל חלופי... ממתין ${delay / 1000} שניות (ניסיון ${attempt}/${MAX_RETRIES})`);
+          } else {
+             onStatus(`יוזם ניסיון חוזר למקטע... ממתין ${delay / 1000} שניות (ניסיון ${attempt}/${MAX_RETRIES}). [חיווי: ${sanitizedErrorMsg}]`);
+          }
         }
         await sleep(delay);
         delay += 10000; // Add 10 seconds each retry
@@ -976,10 +983,10 @@ function getSystemInstruction(chunkWordCount?: number, speakerNames?: string[], 
     return customPrompt;
   }
 
-  let wordCountInstruction = "2. The output length MUST be at least 87% of the input length (up to 13% reduction is allowed for cleaning up spoken text).";
+  let wordCountInstruction = "2. CRITICAL - NO CONTENT LOSS: The output length MUST be at least 90% of the input length. Summarizing, omitting content, or skipping sections is a catastrophic failure. You are only allowed up to 10% reduction for cleaning up spoken text.";
   if (chunkWordCount) {
-    const minWords = Math.floor(chunkWordCount * 0.87);
-    wordCountInstruction = `2. The original source chunk has approximately ${chunkWordCount} words. The output length MUST be at least ${minWords} words (up to 13% reduction is allowed for cleaning up spoken text). DO NOT SUMMARIZE. DO NOT REPEAT TEXT JUST TO REACH THE WORD COUNT. DO NOT start the transcription from the beginning.`;
+    const minWords = Math.floor(chunkWordCount * 0.90);
+    wordCountInstruction = `2. CRITICAL - NO CONTENT LOSS: The original source chunk has approximately ${chunkWordCount} words. The output length MUST be at least ${minWords} words. Summarizing or omitting content is a catastrophic failure. DO NOT SUMMARIZE. DO NOT REPEAT TEXT JUST TO REACH THE WORD COUNT. DO NOT start the transcription from the beginning.`;
   }
 
   let typeInstruction = '';
@@ -1222,8 +1229,8 @@ export async function formatLesson(
 
           // Validation
           const resultWordCount = chunkTextResult.trim().split(/\s+/).filter(w => w.length > 0).length;
-          const minWords = Math.floor(chunkWordCount * 0.80); // 80% leeway
-          
+          const minWords = Math.floor(chunkWordCount * 0.88); // Stricter 88% minimum threshold
+
           // Check for duplications (paragraphs repeated)
           const paragraphs = chunkTextResult.split('\n').map(p => p.trim()).filter(p => p.length > 30);
           const uniqueParagraphs = new Set(paragraphs);
@@ -1235,8 +1242,8 @@ export async function formatLesson(
           }
 
           if (resultWordCount < minWords && attempts < maxAttempts) {
-            if (onStatus) onStatus(`אזהרה: מקטע ${globalIndex + 1} קצר מדי (${resultWordCount} מילים מתוך ${chunkWordCount}). מנסה שוב (ניסיון ${attempts}/${maxAttempts})...`);
-            chunkSystemInstruction += `\n\nCRITICAL WARNING: YOUR PREVIOUS OUTPUT WAS REJECTED BECAUSE IT WAS TOO SHORT (${resultWordCount} words). YOU MUST OUTPUT AT LEAST ${minWords} WORDS. DO NOT SUMMARIZE.`;
+            if (onStatus) onStatus(`אזהרה: זוהה אובדן טקסט במקטע ${globalIndex + 1} (${resultWordCount} מילים מתוך ${chunkWordCount}). מבצע ניסיון מחדש תחת הגדרות מחמירות (${attempts}/${maxAttempts})...`);
+            chunkSystemInstruction += `\n\nCRITICAL WARNING: CONTENT LOSS DETECTED. YOUR PREVIOUS OUTPUT WAS REJECTED BECAUSE IT WAS TOO SHORT (${resultWordCount} words). YOU MUST OUTPUT AT LEAST ${minWords} WORDS. OMITTING CONTENT IS A CATASTROPHIC FAILURE. DO NOT SUMMARIZE. DO NOT LEAVE OUT ANY PART OF THE TEXT.`;
           } else if (hasDuplications && attempts < maxAttempts) {
             if (onStatus) onStatus(`אזהרה: מקטע ${globalIndex + 1} מכיל כפילויות. מנסה שוב (ניסיון ${attempts}/${maxAttempts})...`);
             chunkSystemInstruction += `\n\nCRITICAL WARNING: YOUR PREVIOUS OUTPUT WAS REJECTED BECAUSE IT CONTAINED DUPLICATED PARAGRAPHS. DO NOT REPEAT YOURSELF. DO NOT START OVER.`;

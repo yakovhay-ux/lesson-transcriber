@@ -29,9 +29,9 @@ export default defineConfig(({mode}) => {
           background_color: '#f3efe7',
           lang: 'he',
           dir: 'rtl',
-          display: 'standalone',
+          display: 'browser',
           start_url: '/',
-          id: '/',
+          id: '/?v=5.22',
           icons: [
             {
               src: 'icon-192.png',

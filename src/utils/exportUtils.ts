@@ -6,6 +6,40 @@ export interface ExportItem {
   text: string;
 }
 
+export const exportToGoogleDrive = async (title: string, text: string, token: string): Promise<string | null> => {
+  try {
+    const metadata = { name: title, mimeType: 'application/vnd.google-apps.document' };
+    const boundary = '-------314159265358979323846';
+    const delimiter = "\r\n--" + boundary + "\r\n";
+    const close_delim = "\r\n--" + boundary + "--";
+    const contentType = 'text/plain; charset=UTF-8';
+    const multipartRequestBody =
+      delimiter +
+      'Content-Type: application/json\r\n\r\n' +
+      JSON.stringify(metadata) +
+      delimiter +
+      'Content-Type: ' + contentType + '\r\n\r\n' +
+      text +
+      close_delim;
+    
+    const res = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart', {
+      method: 'POST',
+      headers: {
+        'Authorization': 'Bearer ' + token,
+        'Content-Type': 'multipart/related; boundary=' + boundary
+      },
+      body: multipartRequestBody
+    });
+    
+    const data = await res.json();
+    if (data.id) return `https://docs.google.com/document/d/${data.id}/edit`;
+    return null;
+  } catch (e) {
+    console.error('Drive export error', e);
+    return null;
+  }
+};
+
 export const exportToWord = async (filename: string, items: ExportItem[]): Promise<boolean> => {
   try {
     const children: any[] = [];

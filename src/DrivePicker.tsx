@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 
-const CLIENT_ID = '331818167389-r41dcknve6r3vok3m5d7q8gns8ndv9hp.apps.googleusercontent.com'; // User can replace later if needed
-const APP_ID = '331818167389';
+const CLIENT_ID = import.meta.env.VITE_GOOGLE_CLIENT_ID || '331818167389-r41dcknve6r3vok3m5d7q8gns8ndv9hp.apps.googleusercontent.com';
+const APP_ID = import.meta.env.VITE_GOOGLE_APP_ID || '331818167389';
 const SCOPES = 'https://www.googleapis.com/auth/drive.readonly';
 
 interface DrivePickerProps {
@@ -34,6 +34,7 @@ export const DrivePicker: React.FC<DrivePickerProps> = ({ onFileSelected, disabl
         const client = window.google.accounts.oauth2.initTokenClient({
           client_id: CLIENT_ID,
           scope: SCOPES,
+          ux_mode: 'popup',
           callback: (response: any) => {
             if (response.error !== undefined) {
               console.error('GSI Error:', response.error);

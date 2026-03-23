@@ -1,9 +1,9 @@
 import React, { useState, useRef, useEffect } from "react";
-import { FileAudio, FileText, Loader2, Upload, CheckCircle2, Clock, Link as LinkIcon, Trash2, ChevronDown, ChevronUp, History, RefreshCw, Key, Play, GripVertical, ArrowUpDown, Download, Check, Columns, Music, Video, Copy, Undo2, BookOpen, Users, Sparkles, Edit2, MoreVertical, Share2, MessageCircle, Mail, Printer, Bug, X, Settings, AlertTriangle, Lightbulb } from "lucide-react";
+import { FileAudio, FileText, Loader2, Upload, CheckCircle2, Clock, Link as LinkIcon, Trash2, ChevronDown, ChevronUp, History, RefreshCw, Key, Play, GripVertical, ArrowUpDown, Download, Check, Columns, Music, Video, Copy, Undo2, BookOpen, Users, Sparkles, Edit2, MoreVertical, Share2, MessageCircle, Mail, Printer, Bug, X, Settings, AlertTriangle, Lightbulb, Cloud } from "lucide-react";
 import { Toaster, toast } from 'sonner';
 import { formatLesson, continueTranscription, setApiKey } from "./services/geminiService";
 import { DrivePicker } from "./DrivePicker";
-import { exportToWord, exportToTxt, exportToPdf, shareToWhatsApp, shareToEmail, shareViaWebShare, ExportItem } from "./utils/exportUtils";
+import { exportToWord, exportToTxt, exportToPdf, shareToWhatsApp, shareToEmail, shareViaWebShare, exportToGoogleDrive, ExportItem } from "./utils/exportUtils";
 import { buildHistoryBackupFile, mergeHistoryCollections, parseHistoryBackupFile, stripNonBackupFields } from "./utils/historyBackup";
 import { clearLocalStorage, getLocalStorageItem, parseLocalStorageJSON, setLocalStorageItem } from "./utils/storage";
 import { set as idbSet, get as idbGet, del as idbDel } from 'idb-keyval';
@@ -326,28 +326,65 @@ const ShareModal: React.FC<ShareModalProps> = ({ isOpen, onClose, items }) => {
       toast.error('שגיאה בשיתוף');
     }
   };
+
+  const handleDriveExport = async () => {
+    try {
+      if (!window.gapi || !window.gapi.client || !window.gapi.client.getToken) {
+        toast.error('שגיאת התחברות ל-Google Drive. אנא נסה לרענן את העמוד.');
+        return;
+      }
+      
+      const token = window.gapi.client.getToken()?.access_token;
+      if (!token) {
+        toast.error('לא נמצא אסימון הרשאה. אנא התחבר לחשבון Google שלך בממשק ההגדרות למעלה.');
+        return;
+      }
+
+      toast.info('מכין קובץ לשמירה ב-Drive...', { duration: 2000 });
+      const success = await exportToGoogleDrive(combinedTitle, combinedText, token);
+      
+      if (success) {
+        toast.success('נשמר בהצלחה ב-Google Drive');
+        onClose();
+      } else {
+        toast.error('שגיאה בשמירה ל-Google Drive');
+      }
+    } catch (e) {
+      console.error("Drive export error:", e);
+      toast.error('אירעה שגיאה לא צפויה בשמירה ל-Google Drive');
+    }
+  };
+
   return (
     <div className="fixed inset-0 bg-black/50 backdrop-blur-sm flex items-center justify-center z-50 p-4">
       <div className="bg-white rounded-2xl p-6 w-full max-w-md shadow-2xl border border-slate-100" dir="rtl">
         <h3 className="text-xl font-bold text-slate-800 mb-4">
           {isBulk ? `שתף/ייצא ${items.length} פריטים` : 'שתף/ייצא תמלול'}
         </h3>
-        
+
         <div className="space-y-6">
           <div>
             <h4 className="text-sm font-semibold text-slate-500 mb-3">שמור כקובץ</h4>
-            <div className="grid grid-cols-3 gap-3">
+            <div className="grid grid-cols-4 gap-2">
               <button onClick={() => handleExport('word')} className="flex flex-col items-center justify-center p-3 rounded-xl bg-blue-50 text-blue-600 hover:bg-blue-100 transition-colors">
-                <FileText className="w-6 h-6 mb-2" />
-                <span className="text-xs font-medium">Word</span>
+                <FileText className="w-5 h-5 mb-2" />
+                <span className="text-[10px] md:text-sm font-medium">Word</span>
               </button>
               <button onClick={() => handleExport('pdf')} className="flex flex-col items-center justify-center p-3 rounded-xl bg-red-50 text-red-600 hover:bg-red-100 transition-colors">
-                <FileText className="w-6 h-6 mb-2" />
-                <span className="text-xs font-medium">PDF</span>
+                <FileText className="w-5 h-5 mb-2" />
+                <span className="text-[10px] md:text-sm font-medium">PDF</span>
               </button>
               <button onClick={() => handleExport('txt')} className="flex flex-col items-center justify-center p-3 rounded-xl bg-sky-50 text-slate-600 hover:bg-slate-100 transition-colors">
-                <FileText className="w-6 h-6 mb-2" />
-                <span className="text-xs font-medium">טקסט</span>
+                <FileText className="w-5 h-5 mb-2" />
+                <span className="text-[10px] md:text-sm font-medium">טקסט</span>
+              </button>
+              <button 
+                onClick={handleDriveExport} 
+                className="flex flex-col items-center justify-center p-3 rounded-xl bg-emerald-50 text-emerald-600 hover:bg-emerald-100 transition-colors col-span-1 border border-emerald-100/50 hover:shadow-sm"
+                title="שמור ל-Google Drive"
+              >
+                <Cloud className="w-5 h-5 mb-2" />
+                <span className="text-[10px] md:text-sm font-medium">Drive</span>
               </button>
             </div>
           </div>

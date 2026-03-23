@@ -66,10 +66,13 @@ const validateFormattedOutput = (output: string, coreRawText: string): { isValid
   
   const outputWords = getWords(outputClean);
   const coreWords = getWords(coreClean);
-  
-  const minWords = Math.floor(coreWords.length * 0.85);
+
+  const ratio = coreWords.length > 0 ? Math.round((outputWords.length / coreWords.length) * 100) : 0;
+  logger.info(`[Phase 3 Audit] Input: ${coreWords.length}, Output: ${outputWords.length}, Ratio: ${ratio}%`);
+
+  const minWords = Math.floor(coreWords.length * 0.92);
   const maxWords = Math.ceil(coreWords.length * 1.15);
-  
+
   if (outputWords.length < minWords) {
     return { isValid: false, reason: `Word count too low. Core: ${coreWords.length}, Output: ${outputWords.length}` };
   }
