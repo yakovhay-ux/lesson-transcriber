@@ -75,6 +75,8 @@ interface ShareModalProps {
 
 const APP_VERSION = '5.29';
 const HISTORY_STORAGE_KEY = 'transcriptionHistory';
+const IS_LOCAL_SERVER = typeof window !== 'undefined' &&
+  (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
 const API_KEY_STORAGE_KEY = 'gemini_api_key';
 const FOLDER_ORDER_STORAGE_KEY = 'customFolderOrder';
 const INTERRUPTED_PROCESSING_ERROR = 'העיבוד הופסק באמצע';
@@ -1849,6 +1851,20 @@ export default function App() {
     await Promise.all(validItems.map(item => handleProcessItem(item.id)));
   };
   const handleFilesAdded = (files: File[]) => {
+    if (!IS_LOCAL_SERVER) {
+      const hasHeavyMedia = files.some(f => {
+        const isMedia = f.type.startsWith('audio/') || f.type.startsWith('video/');
+        const isLarge = f.size > 20 * 1024 * 1024; // > 20 MB
+        return isMedia && isLarge;
+      });
+      if (hasHeavyMedia) {
+        toast.info(
+          'קבצי שמע/וידאו גדולים דורשים חיתוך מקדים שמתבצע רק כשהשרת המקומי פעיל. ' +
+          'להפעלה מלאה — הרץ את האפליקציה מהמחשב. קבצים קצרים (עד ~20MB) יעובדו ישירות.',
+          { duration: 8000 }
+        );
+      }
+    }
     setPendingFiles(files);
     setInputType('file');
     setIsWizardOpen(true);
@@ -2408,8 +2424,12 @@ className="flex flex-col h-full order-1 md:order-2">
                 </div>
                 <div className="text-center">
                   <p className="text-sm font-medium text-slate-700">לחצו או גררו קבצים לכאן</p>
-                  
-<p className="text-xs text-slate-500 mt-1">ניתן להעלות מספר קבצים יחד (MP3, MP4, DOCX, PDF, TXT)</p>
+                  <p className="text-xs text-slate-500 mt-1">ניתן להעלות מספר קבצים יחד (MP3, MP4, DOCX, PDF, TXT)</p>
+                  {!IS_LOCAL_SERVER && (
+                    <p className="text-[10px] text-amber-600 mt-2 bg-amber-50 rounded px-2 py-1 border border-amber-200">
+                      ⚠️ קבצי שמע/וידאו מעל ~20MB דורשים הפעלה מהמחשב
+                    </p>
+                  )}
                 </div>
               </div>
             </div>

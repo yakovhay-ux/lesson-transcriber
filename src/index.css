@@ -598,6 +598,40 @@ body {
   background: rgb(255 255 255 / 0.92);
 }
 
+/* ─── Mobile UX improvements ──────────────────────────────────────────────── */
+@media (max-width: 640px) {
+  /* Prevent iOS Safari from auto-zooming when tapping inputs (requires ≥16px) */
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+  textarea,
+  select {
+    font-size: 16px !important;
+  }
+
+  /* Ensure all interactive elements are reachable by a finger (44 × 44 px Apple HIG) */
+  button:not([data-compact]) {
+    min-height: 44px;
+  }
+
+  /* Thinner scrollbar on mobile */
+  ::-webkit-scrollbar {
+    width: 4px;
+    height: 4px;
+  }
+
+  /* Header buttons are intentionally compact — restore their natural height */
+  .app-header button {
+    min-height: 36px;
+  }
+}
+
+/* ─── Responsive header overflow guard ────────────────────────────────────── */
+@media (max-width: 480px) {
+  .app-header {
+    border-radius: 16px;
+  }
+}
+
+/* ─── Error overlay mobile ─────────────────────────────────────────────────── */
 @media (max-width: 640px) {
   .error-overlay {
     right: 0.6rem;
