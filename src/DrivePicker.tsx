@@ -1,5 +1,56 @@
 import React, { useState, useEffect } from 'react';
 
+// Minimal type declarations for dynamically-loaded Google APIs (gapi + GSI).
+declare global {
+  interface Window {
+    gapi: {
+      load: (module: string, callback: () => void) => void;
+    };
+    google: {
+      accounts: {
+        oauth2: {
+          initTokenClient: (config: GsiTokenClientConfig) => GsiTokenClient;
+        };
+      };
+      picker: {
+        DocsView: new (viewId: string) => { setIncludeFolders: (val: boolean) => typeof this };
+        ViewId: { DOCS: string };
+        PickerBuilder: new () => {
+          addView: (view: unknown) => typeof this;
+          setOAuthToken: (token: string) => typeof this;
+          setAppId: (id: string) => typeof this;
+          setCallback: (cb: (data: PickerCallbackData) => void) => typeof this;
+          build: () => { setVisible: (val: boolean) => void };
+        };
+        Action: { PICKED: string };
+        Response: { DOCUMENTS: string };
+        Document: { ID: string; NAME: string; MIME_TYPE: string };
+      };
+    };
+  }
+}
+
+interface GsiTokenClientConfig {
+  client_id: string;
+  scope: string;
+  ux_mode: string;
+  callback: (response: GsiTokenResponse) => void;
+}
+
+interface GsiTokenClient {
+  requestAccessToken: (options: { prompt: string }) => void;
+}
+
+interface GsiTokenResponse {
+  access_token: string;
+  error?: string;
+}
+
+interface PickerCallbackData {
+  action: string;
+  [key: string]: unknown;
+}
+
 const CLIENT_ID = import.meta.env.VITE_GOOGLE_CLIENT_ID || '331818167389-r41dcknve6r3vok3m5d7q8gns8ndv9hp.apps.googleusercontent.com';
 const APP_ID = import.meta.env.VITE_GOOGLE_APP_ID || '331818167389';
 const SCOPES = 'https://www.googleapis.com/auth/drive.readonly';
@@ -11,7 +62,7 @@ interface DrivePickerProps {
 
 export const DrivePicker: React.FC<DrivePickerProps> = ({ onFileSelected, disabled }) => {
   const [pickerApiLoaded, setPickerApiLoaded] = useState(false);
-  const [tokenClient, setTokenClient] = useState<any>(null);
+  const [tokenClient, setTokenClient] = useState<GsiTokenClient | null>(null);
 
   useEffect(() => {
     // Load the Google Picker API
@@ -35,7 +86,7 @@ export const DrivePicker: React.FC<DrivePickerProps> = ({ onFileSelected, disabl
           client_id: CLIENT_ID,
           scope: SCOPES,
           ux_mode: 'popup',
-          callback: (response: any) => {
+          callback: (response: GsiTokenResponse) => {
             if (response.error !== undefined) {
               console.error('GSI Error:', response.error);
               return;
@@ -77,13 +128,13 @@ export const DrivePicker: React.FC<DrivePickerProps> = ({ onFileSelected, disabl
       .addView(view)
       .setOAuthToken(accessToken)
       .setAppId(APP_ID)
-      .setCallback((data: any) => pickerCallback(data, accessToken))
+      .setCallback((data: PickerCallbackData) => pickerCallback(data, accessToken))
       .build();
 
     picker.setVisible(true);
   };
 
-  const pickerCallback = (data: any, accessToken: string) => {
+  const pickerCallback = (data: PickerCallbackData, accessToken: string) => {
     if (data.action === window.google.picker.Action.PICKED) {
       const document = data[window.google.picker.Response.DOCUMENTS][0];
       const fileId = document[window.google.picker.Document.ID];

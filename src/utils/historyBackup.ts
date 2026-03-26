@@ -231,24 +231,70 @@ export const buildHistoryBackupFile = <T extends object>(
   items,
 });
 
+const MAX_IMPORT_ITEMS = 2000;
+const MAX_STRING_FIELD_LENGTH = 2_000_000; // 2 MB per string field
+
+/** Validates a single item from an imported backup. Returns false for objects
+ *  that are missing required fields, have wrong types, or contain oversized values. */
+const isValidHistoryItem = (item: unknown): item is Record<string, unknown> => {
+  if (typeof item !== 'object' || item === null || Array.isArray(item)) return false;
+  const rec = item as Record<string, unknown>;
+
+  // Required: id must be a non-empty string
+  if (typeof rec.id !== 'string' || rec.id.trim().length === 0) return false;
+
+  // Required: date must be a finite positive number
+  if (typeof rec.date !== 'number' || !Number.isFinite(rec.date) || rec.date <= 0) return false;
+
+  // Guard against oversized string fields that could cause memory issues
+  for (const [, value] of Object.entries(rec)) {
+    if (typeof value === 'string' && value.length > MAX_STRING_FIELD_LENGTH) return false;
+  }
+
+  return true;
+};
+
 export const parseHistoryBackupFile = (rawText: string): Record<string, unknown>[] => {
+  if (rawText.length > 500_000_000) {
+    throw new Error('Backup file is too large to import (max 500 MB).');
+  }
+
   const parsed = JSON.parse(rawText) as unknown;
 
+  let rawItems: unknown[];
+
   if (Array.isArray(parsed)) {
-    return parsed.filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null);
-  }
+    rawItems = parsed;
+  } else if (typeof parsed === 'object' && parsed !== null) {
+    const candidate = parsed as { schemaVersion?: unknown; items?: unknown; transcripts?: unknown };
 
-  if (typeof parsed === 'object' && parsed !== null) {
-    const items = (parsed as { items?: unknown; transcripts?: unknown }).items;
-    const transcripts = (parsed as { transcripts?: unknown }).transcripts;
-    const collection = Array.isArray(items) ? items : Array.isArray(transcripts) ? transcripts : null;
-
-    if (collection) {
-      return collection.filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null);
+    if (candidate.schemaVersion !== undefined && candidate.schemaVersion !== 1) {
+      throw new Error(`Unsupported backup schema version: ${candidate.schemaVersion}`);
     }
+
+    const collection = Array.isArray(candidate.items)
+      ? candidate.items
+      : Array.isArray(candidate.transcripts)
+        ? candidate.transcripts
+        : null;
+
+    if (!collection) throw new Error('Invalid history backup file: no items array found.');
+    rawItems = collection;
+  } else {
+    throw new Error('Invalid history backup file: expected an array or backup object.');
   }
 
-  throw new Error('Invalid history backup file');
+  if (rawItems.length > MAX_IMPORT_ITEMS) {
+    throw new Error(`Backup contains too many items (${rawItems.length}). Maximum allowed: ${MAX_IMPORT_ITEMS}.`);
+  }
+
+  const validItems = rawItems.filter(isValidHistoryItem);
+
+  if (rawItems.length > 0 && validItems.length === 0) {
+    throw new Error('Backup file contains no valid items (all entries failed validation).');
+  }
+
+  return validItems;
 };
 
 export const isSameHistoryItem = <T extends HistoryComparableItem>(left: T, right: T): boolean => {

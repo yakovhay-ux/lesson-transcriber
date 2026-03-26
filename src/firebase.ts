@@ -1,5 +1,5 @@
 import { initializeApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged, User } from 'firebase/auth';
+import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged, User, browserLocalPersistence, setPersistence } from 'firebase/auth';
 import { getFirestore, collection, doc, setDoc, getDoc, getDocs, query, where, deleteDoc, onSnapshot, writeBatch, getDocFromServer } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
@@ -9,9 +9,15 @@ export const auth = getAuth(app);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const googleProvider = new GoogleAuthProvider();
 
+// Use localStorage so auth state persists across tabs/restarts without
+// relying on sessionStorage, which causes "missing initial state" errors.
+// We store the promise so loginWithGoogle can await it before opening the popup.
+export const authReady = setPersistence(auth, browserLocalPersistence).catch(() => {});
+
 // Auth functions
 export const loginWithGoogle = async () => {
   try {
+    await authReady;
     const result = await signInWithPopup(auth, googleProvider);
     return result.user;
   } catch (error: any) {
@@ -91,8 +97,11 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
     operationType,
     path
   }
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
-  throw new Error(JSON.stringify(errInfo));
+  console.error('Firestore Error:', errInfo);
+  const humanMessage = `Firestore ${operationType} failed${path ? ` (${path})` : ''}: ${errInfo.error}`;
+  const structured = new Error(humanMessage);
+  (structured as Error & { firestoreInfo: FirestoreErrorInfo }).firestoreInfo = errInfo;
+  throw structured;
 }
 
 // Test connection

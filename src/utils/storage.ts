@@ -51,3 +51,32 @@ export function parseLocalStorageJSON<T>(key: string, fallback: T): T {
     return fallback;
   }
 }
+
+/**
+ * Saves a JSON array to localStorage using a slim transformer that strips
+ * heavy fields before serializing. On QuotaExceededError, drops the oldest
+ * half of items and retries until something fits or the array is exhausted.
+ */
+export function setLocalStorageJSONArray<T>(
+  key: string,
+  items: T[],
+  slim: (item: T) => unknown,
+  maxItems = 100
+): boolean {
+  let toSave = items.slice(-maxItems).map(slim);
+
+  while (toSave.length > 0) {
+    try {
+      window.localStorage.setItem(key, JSON.stringify(toSave));
+      return true;
+    } catch {
+      if (toSave.length === 1) {
+        warnStorageFailure(`write:${key}`, 'QuotaExceeded even for single slim item');
+        return false;
+      }
+      toSave = toSave.slice(Math.floor(toSave.length / 2));
+    }
+  }
+
+  return false;
+}

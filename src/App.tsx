@@ -5,7 +5,7 @@ import { formatLesson, continueTranscription, setApiKey } from "./services/gemin
 import { DrivePicker } from "./DrivePicker";
 import { exportToWord, exportToTxt, exportToPdf, shareToWhatsApp, shareToEmail, shareViaWebShare, exportToGoogleDrive, ExportItem } from "./utils/exportUtils";
 import { buildHistoryBackupFile, mergeHistoryCollections, parseHistoryBackupFile, stripNonBackupFields } from "./utils/historyBackup";
-import { clearLocalStorage, getLocalStorageItem, parseLocalStorageJSON, setLocalStorageItem } from "./utils/storage";
+import { clearLocalStorage, getLocalStorageItem, parseLocalStorageJSON, setLocalStorageItem, setLocalStorageJSONArray } from "./utils/storage";
 import { set as idbSet, get as idbGet, del as idbDel } from 'idb-keyval';
 import { auth, db, loginWithGoogle, logout as firebaseLogout, handleFirestoreError, OperationType } from "./firebase";
 import { onAuthStateChanged, User } from "firebase/auth";
@@ -211,6 +211,17 @@ const readCachedHistory = (): TranscriptionItem[] => {
   return parseLocalStorageJSON<Record<string, unknown>[]>(HISTORY_STORAGE_KEY, []).map((item) =>
     normalizeHistoryItemRecord(item, { treatProcessingAsError: true })
   );
+};
+
+const HEAVY_STORAGE_FIELDS = [
+  'resultText', 'formattedText', 'originalText',
+  'rawText', 'rawContent', 'processedChunks', 'rawFile',
+] as const;
+
+const slimForStorage = (item: TranscriptionItem): Omit<TranscriptionItem, typeof HEAVY_STORAGE_FIELDS[number]> => {
+  const slim = { ...item } as Record<string, unknown>;
+  for (const field of HEAVY_STORAGE_FIELDS) delete slim[field];
+  return slim as Omit<TranscriptionItem, typeof HEAVY_STORAGE_FIELDS[number]>;
 };
 
 const normalizeFirestoreHistoryItem = (item: Record<string, unknown>, id: string): TranscriptionItem => {
@@ -1249,9 +1260,9 @@ export default function App() {
   // Save history to local storage when it changes (always, to act as local cache)
   useEffect(() => {
     if (isAuthReady && !isSyncing) {
-      setLocalStorageItem(HISTORY_STORAGE_KEY, JSON.stringify(history));
+      setLocalStorageJSONArray(HISTORY_STORAGE_KEY, history, slimForStorage);
     } else if (!user && isAuthReady) {
-      setLocalStorageItem(HISTORY_STORAGE_KEY, JSON.stringify(history));
+      setLocalStorageJSONArray(HISTORY_STORAGE_KEY, history, slimForStorage);
     }
     
     if (customFolderOrder.length > 0) {

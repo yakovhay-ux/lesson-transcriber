@@ -30,7 +30,12 @@ export const exportToGoogleDrive = async (title: string, text: string, token: st
       },
       body: multipartRequestBody
     });
-    
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => res.statusText);
+      throw new Error(`Google Drive upload failed (${res.status}): ${errText}`);
+    }
+
     const data = await res.json();
     if (data.id) return `https://docs.google.com/document/d/${data.id}/edit`;
     return null;
@@ -42,7 +47,7 @@ export const exportToGoogleDrive = async (title: string, text: string, token: st
 
 export const exportToWord = async (filename: string, items: ExportItem[]): Promise<boolean> => {
   try {
-    const children: any[] = [];
+    const children: (Paragraph)[] = [];
     
     items.forEach((item, index) => {
       // Add title

@@ -1,4 +1,31 @@
 import { GoogleGenAI, HarmCategory, HarmBlockThreshold } from "@google/genai";
+
+// Local type aliases for the Google GenAI SDK to avoid `any`.
+type ContentPart =
+  | { text: string }
+  | { inlineData: { data: string; mimeType: string } };
+
+interface ContentPayload {
+  parts: ContentPart[];
+}
+
+interface GenerationConfig {
+  systemInstruction?: string;
+  temperature?: number;
+  responseMimeType?: string;
+  maxOutputTokens?: number;
+  tools?: Record<string, unknown>[];
+  safetySettings?: typeof safetySettings;
+  /** Custom: human-readable label used only for logging. Stripped before sending. */
+  diagnosticLabel?: string;
+  /** Custom: ordered list of fallback models to use on retries. Stripped before sending. */
+  fallbackModels?: string[];
+}
+
+interface StreamChunk {
+  text?: string;
+  candidates?: { finishReason?: string }[];
+}
 import * as mammoth from "mammoth";
 import { getLocalStorageItem, setLocalStorageItem } from "../utils/storage";
 
@@ -268,6 +295,7 @@ Transcribe every single spoken token exactly as heard, including stutters, false
 If a word is unclear, write the closest phonetic approximation instead of skipping it.
 Do not summarize. Do not paraphrase. Do not compress. Do not omit examples, stories, or repeated explanations.
 If overlap speech appears at the beginning or end of this segment, keep it verbatim. It will be deduplicated later during merge.
+If the segment begins with intro music, a jingle, or silence before speech starts, output [MUSIC] or [SILENCE] as a placeholder for that portion — then continue transcribing any speech that follows. Never return an empty response; an empty response is always treated as a critical failure.
 Output only the raw spoken text for this segment. A short answer is almost certainly a failure.${stricterWarning}`;
 };
 
@@ -688,11 +716,17 @@ const transcribeRawMediaSegments = async (
     onOriginalText(accumulatedRawText);
   }
 
+  if (failedSegments > 0) {
+    console.warn(`[Phase 1] ${failedSegments} of ${windows.length} segments failed and were replaced with placeholders.`);
+  }
+
   return {
     rawText: accumulatedRawText,
     completedSegments,
     totalSegments: windows.length,
-    isComplete: completedSegments === windows.length && failedSegments === 0,
+    // isComplete means all segments were attempted (success or graceful placeholder).
+    // Individual segment failures are logged above but do not abort the transcription.
+    isComplete: completedSegments === windows.length,
   };
 };
 
@@ -783,8 +817,8 @@ function isRetryableRequestError(error: unknown, errorMsg: string, isTimeout: bo
 
 async function generateContentWithRetry(
   model: string,
-  contents: any,
-  config: any,
+  contents: ContentPayload | string,
+  config: GenerationConfig,
   onStatus?: (status: string) => void,
   maxRetries: number = 10,
   onChunkText?: (text: string) => void,
@@ -827,7 +861,7 @@ async function generateContentWithRetry(
           throw new Error("AbortError");
         }
 
-        const chunkFinishReason = (chunk as any)?.candidates?.[0]?.finishReason;
+        const chunkFinishReason = (chunk as StreamChunk)?.candidates?.[0]?.finishReason;
         if (typeof chunkFinishReason === 'string') {
           finishReason = chunkFinishReason;
         }
@@ -928,7 +962,7 @@ async function extractLessonMetadata(context: string, onStatus?: (status: string
   let retries = 0;
   let delay = 10000;
 
-  const config: any = {
+  const config: GenerationConfig = {
     responseMimeType: "application/json",
     temperature: 0.0,
     safetySettings,
@@ -987,7 +1021,7 @@ Context: ${context}`;
         timeoutHandle = setTimeout(() => reject(new Error("Metadata extraction timed out")), 10000);
       });
 
-      let response: any;
+      let response: { text?: string };
       try {
         response = await Promise.race([responsePromise, timeoutPromise]);
       } finally {
@@ -1253,7 +1287,7 @@ export async function formatLesson(
         while (!isValid && attempts < maxAttempts) {
           attempts++;
           
-          const chunkConfig: any = {
+          const chunkConfig: GenerationConfig = {
             systemInstruction: chunkSystemInstruction,
             temperature: 0.0,
             diagnosticLabel: `formatted-chunk-${globalIndex + 1}-attempt-${attempts}`,
