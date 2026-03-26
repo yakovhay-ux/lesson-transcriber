@@ -135,28 +135,35 @@ const appendRawText = (existingText: string, incomingText: string) => {
   const existing = normalizeTranscriptWhitespace(existingText);
   const incoming = normalizeTranscriptWhitespace(incomingText);
 
-  if (!existing) {
-    return incoming;
-  }
-
-  if (!incoming) {
-    return existing;
-  }
+  if (!existing) return incoming;
+  if (!incoming) return existing;
 
   const existingWords = existing.split(' ');
   const incomingWords = incoming.split(' ');
   const maxOverlap = Math.min(160, existingWords.length, incomingWords.length);
+  const minOverlap = 12;
 
-  for (let overlap = maxOverlap; overlap >= 12; overlap -= 1) {
+  // Build candidate overlap sizes by finding positions in existingWords[-maxOverlap:]
+  // where existingWords[i] matches incomingWords[0], then verify the full window.
+  // This avoids the O(n²) worst case of the naive descending scan.
+  const firstIncoming = incomingWords[0];
+  const candidates: number[] = [];
+  for (let i = existingWords.length - maxOverlap; i < existingWords.length - minOverlap + 1; i++) {
+    if (existingWords[i] === firstIncoming) {
+      candidates.push(existingWords.length - i); // overlap size
+    }
+  }
+  // Check from largest to smallest
+  candidates.sort((a, b) => b - a);
+
+  for (const overlap of candidates) {
     let matches = true;
-
-    for (let index = 0; index < overlap; index += 1) {
+    for (let index = 1; index < overlap; index += 1) {
       if (existingWords[existingWords.length - overlap + index] !== incomingWords[index]) {
         matches = false;
         break;
       }
     }
-
     if (matches) {
       const remainder = incomingWords.slice(overlap).join(' ');
       return remainder ? `${existing} ${remainder}` : existing;
@@ -311,8 +318,9 @@ const getContiguousCompletedSegmentCount = (segments: Array<RawSegmentResult | u
   return count;
 };
 
-const SPLIT_MEDIA_URL = 'http://localhost:3000/api/split-media';
-const TEMP_CHUNKS_CLEANUP_URL = 'http://localhost:3000/api/temp-chunks/cleanup';
+const API_BASE_URL = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
+const SPLIT_MEDIA_URL = `${API_BASE_URL}/api/split-media`;
+const TEMP_CHUNKS_CLEANUP_URL = `${API_BASE_URL}/api/temp-chunks/cleanup`;
 
 const cleanupTempChunks = async () => {
   try {
@@ -335,7 +343,7 @@ const fetchMediaSegment = async (file: File, window: MediaSegmentWindow): Promis
   formData.append('startSec', window.startSec.toString());
   formData.append('durationSec', window.durationSec.toString());
 
-  console.log('[Client] Sending request to http://localhost:3000/api/split-media');
+  console.log(`[Client] Sending request to ${SPLIT_MEDIA_URL}`);
 
   const response = await fetch(SPLIT_MEDIA_URL, {
     method: 'POST',
@@ -591,6 +599,7 @@ const transcribeRawMediaSegments = async (
   const completedSegmentResults: Array<RawSegmentResult | undefined> = new Array(windows.length).fill(undefined);
   let nextWindowIndex = 0;
   let completedSegments = 0;
+  let failedSegments = 0;
 
   // Each gate resolves when the corresponding segment finishes (success or failure).
   // This enforces chronological ordering: segment N cannot start until segment N-1 has completed.
@@ -611,20 +620,11 @@ const transcribeRawMediaSegments = async (
       const window = windows[currentIndex];
 
       try {
-        // Block until the previous segment has finished to preserve chronological order.
-        if (currentIndex > 0) {
-          await completionGates[currentIndex - 1].promise;
-        }
-
-        // Re-check abort after potentially waiting on the gate.
-        if (abortSignal?.aborted) {
-          throw new Error('AbortError');
-        }
-
         if (onStatus) {
           onStatus(buildSegmentStatus(window.segmentIndex, windows.length, 'Preparing audio slice...'));
         }
 
+        // Run transcription without waiting on the gate — allows true parallelism.
         try {
           const segmentResult = await transcribeSingleMediaSegment(
             file,
@@ -643,17 +643,25 @@ const transcribeRawMediaSegments = async (
           console.error(`[Phase 1] ${getSegmentLogLabel(window)} failed exhaustively. Skipping segment to allow graceful recovery.`, err);
           completedSegmentResults[currentIndex] = buildRawSegmentResult(window, ` [חסר תמלול למקטע ${currentIndex + 1}] `);
           completedSegments += 1;
+          failedSegments += 1;
+        }
+
+        // Wait for the previous segment's gate before reporting results, to
+        // ensure onOriginalText is called in chronological order.
+        if (currentIndex > 0) {
+          await completionGates[currentIndex - 1].promise;
+        }
+
+        // Re-check abort after potentially waiting on the gate.
+        if (abortSignal?.aborted) {
+          throw new Error('AbortError');
         }
 
         const contiguousMergedRawText = getContiguousMergedRawText(completedSegmentResults);
         const mergedPrefixWordCount = countTranscriptWords(contiguousMergedRawText);
         const contiguousCompletedSegmentCount = getContiguousCompletedSegmentCount(completedSegmentResults);
 
-        if (contiguousCompletedSegmentCount > currentIndex) {
-          console.log(`[Phase 1] Merged prefix advanced to ${mergedPrefixWordCount} words across ${contiguousCompletedSegmentCount} sequential chunks.`);
-        } else {
-          console.log(`[Phase 1] ${getSegmentLogLabel(window)} completed out of order. Merged prefix remains ${mergedPrefixWordCount} words across ${contiguousCompletedSegmentCount} sequential chunks.`);
-        }
+        console.log(`[Phase 1] Merged prefix advanced to ${mergedPrefixWordCount} words across ${contiguousCompletedSegmentCount} sequential chunks.`);
 
         if (onOriginalText && contiguousMergedRawText) {
           onOriginalText(contiguousMergedRawText);
@@ -684,7 +692,7 @@ const transcribeRawMediaSegments = async (
     rawText: accumulatedRawText,
     completedSegments,
     totalSegments: windows.length,
-    isComplete: completedSegments === windows.length,
+    isComplete: completedSegments === windows.length && failedSegments === 0,
   };
 };
 
@@ -881,21 +889,27 @@ const getMediaDuration = (file: File): Promise<number> => {
     const url = URL.createObjectURL(file);
     const media = document.createElement(file.type.startsWith('video/') ? 'video' : 'audio');
     
-    // Set a timeout to prevent hanging
-    const timeoutId = setTimeout(() => {
-      resolve(0);
+    const cleanup = () => {
+      media.src = '';
       URL.revokeObjectURL(url);
-    }, 5000); // 5 seconds timeout
+    };
+
+    const timeoutId = setTimeout(() => {
+      clearTimeout(timeoutId);
+      cleanup();
+      resolve(0);
+    }, 5000);
 
     media.onloadedmetadata = () => {
       clearTimeout(timeoutId);
-      resolve(media.duration);
-      URL.revokeObjectURL(url);
+      const duration = media.duration;
+      cleanup();
+      resolve(duration);
     };
     media.onerror = () => {
       clearTimeout(timeoutId);
+      cleanup();
       resolve(0);
-      URL.revokeObjectURL(url);
     };
     media.src = url;
   });
@@ -965,12 +979,20 @@ Context: ${context}`;
         config
       });
 
-      // Add a 10-second timeout to the metadata extraction
-      const timeoutPromise = new Promise((_, reject) => {
-        setTimeout(() => reject(new Error("Metadata extraction timed out")), 10000);
+      // Add a 10-second timeout to the metadata extraction.
+      // The timer handle is kept so it can be cleared when the request wins the
+      // race, preventing a dangling rejection from the timeout promise.
+      let timeoutHandle: ReturnType<typeof setTimeout>;
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timeoutHandle = setTimeout(() => reject(new Error("Metadata extraction timed out")), 10000);
       });
 
-      const response = await Promise.race([responsePromise, timeoutPromise]) as any;
+      let response: any;
+      try {
+        response = await Promise.race([responsePromise, timeoutPromise]);
+      } finally {
+        clearTimeout(timeoutHandle!);
+      }
       
       const text = response.text;
       if (text) {
@@ -1002,7 +1024,7 @@ Context: ${context}`;
   }
 }
 
-function getSystemInstruction(chunkWordCount?: number, speakerNames?: string[], transcriptionType: 'lesson' | 'conversation' | 'song' | 'story' | 'custom' = 'lesson', isFirstChunk: boolean = true, customPrompt?: string) {
+function getSystemInstruction(chunkWordCount?: number, speakerNames?: string[], transcriptionType: 'lesson' | 'conversation' | 'song' | 'story' | 'custom' = 'lesson', customPrompt?: string) {
   if (transcriptionType === 'custom' && customPrompt) {
     return customPrompt;
   }
@@ -1102,6 +1124,7 @@ export async function formatLesson(
   let isAudioVideo = false;
   let durationStr = "";
   let shouldCleanupTempChunks = false;
+  try {
 
   if (inputType === 'text') {
     textToProcess = content as string;
@@ -1157,6 +1180,7 @@ export async function formatLesson(
     );
   } else if (isAudioVideo) {
     if (onStatus) onStatus("מחלץ טקסט גולמי מהקובץ בסגמנטים חופפים (שלב 1 מתוך 2)...");
+    shouldCleanupTempChunks = true;
     const rawExtraction = await transcribeRawMediaSegments(content as File, onOriginalText, onStatus, abortSignal);
     if (!rawExtraction.isComplete) {
       reportTranscriptionRuntimeError(
@@ -1166,7 +1190,6 @@ export async function formatLesson(
       );
       throw new Error(`Phase 1 incomplete: only ${rawExtraction.completedSegments} of ${rawExtraction.totalSegments} media segments were processed.`);
     }
-    shouldCleanupTempChunks = true;
     textToProcess = rawExtraction.rawText;
     if (onStatus) onStatus('שלב 1 הושלם. מתחיל שלב 2...');
   }
@@ -1191,6 +1214,9 @@ export async function formatLesson(
     const results: string[] = (existingResults && existingResults.length === chunks.length) 
       ? [...existingResults] 
       : new Array(chunks.length).fill("");
+    // Holds the latest streaming text for each chunk so parallel streaming
+    // callbacks don't overwrite each other's in-progress output.
+    const streamingResults: string[] = [...results];
     if (onProgress) onProgress([...results]);
     const batchSize = 4; // Turbo Mode restored for paid accounts
     
@@ -1215,8 +1241,7 @@ export async function formatLesson(
         if (results[globalIndex]) return;
 
         const chunkWordCount = chunk.trim().split(/\s+/).filter(w => w.length > 0).length;
-        const isFirstChunk = globalIndex === 0;
-        let chunkSystemInstruction = getSystemInstruction(chunkWordCount, speakerNames, transcriptionType, isFirstChunk);
+        let chunkSystemInstruction = getSystemInstruction(chunkWordCount, speakerNames, transcriptionType, customPrompt);
 
         console.info(`[TranscriptionDiag] Chunk ${globalIndex + 1}/${chunks.length} start, sourceWords=${chunkWordCount}`);
 
@@ -1244,9 +1269,8 @@ export async function formatLesson(
             onStatus,
             10,
             (text) => {
-              const tempResults = [...results];
-              tempResults[globalIndex] = text;
-              if (onUpdate) onUpdate(header + tempResults.filter(Boolean).join("\n"));
+              streamingResults[globalIndex] = text;
+              if (onUpdate) onUpdate(header + streamingResults.filter(Boolean).join("\n"));
             },
             abortSignal
           );
@@ -1277,6 +1301,7 @@ export async function formatLesson(
         }
 
         results[globalIndex] = chunkTextResult;
+        streamingResults[globalIndex] = chunkTextResult;
         console.info(`[TranscriptionDiag] Chunk ${globalIndex + 1}/${chunks.length} completed, outputWords=${chunkTextResult.trim() ? chunkTextResult.trim().split(/\s+/).filter(Boolean).length : 0}`);
         if (onProgress) onProgress([...results]);
       });
@@ -1291,13 +1316,15 @@ export async function formatLesson(
     }
     
     const finalFormattedText = header + results.filter(Boolean).join("\n");
-    if (shouldCleanupTempChunks) {
-      await cleanupTempChunks();
-    }
     return finalFormattedText;
   }
 
   return "";
+  } finally {
+    if (shouldCleanupTempChunks) {
+      await cleanupTempChunks();
+    }
+  }
 }
 
 export async function continueTranscription(

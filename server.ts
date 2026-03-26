@@ -175,16 +175,25 @@ async function startServer() {
 
   mkdirSync(tempChunksRoot, { recursive: true });
 
-  app.use(cors());
+  const isLocalRequest = (req: express.Request): boolean => {
+    const ip = req.ip || req.socket.remoteAddress || '';
+    return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
+  };
+
+  app.use(cors({
+    origin: (origin, callback) => {
+      if (!origin || /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
+        callback(null, true);
+      } else {
+        callback(new Error('CORS: origin not allowed'));
+      }
+    },
+  }));
   app.use(express.json());
 
   // API routes FIRST
   app.get("/api/health", (req, res) => {
     res.json({ status: "ok" });
-  });
-
-  app.get("/api/config", (req, res) => {
-    res.json({ geminiApiKey: process.env.GEMINI_API_KEY });
   });
 
   const handleSplitMedia: express.RequestHandler = async (req, res) => {
@@ -293,7 +302,11 @@ async function startServer() {
 
   app.post("/api/media-segment", upload.single("file"), handleSplitMedia);
   app.post("/api/split-media", upload.single("file"), handleSplitMedia);
-  app.post("/api/temp-chunks/cleanup", async (_req, res) => {
+  app.post("/api/temp-chunks/cleanup", async (req, res) => {
+    if (!isLocalRequest(req)) {
+      res.status(403).json({ error: 'Forbidden' });
+      return;
+    }
     try {
       await fs.rm(tempChunksRoot, { recursive: true, force: true });
       console.log(`[Cleanup] Removed temp_chunks root: ${tempChunksRoot}`);

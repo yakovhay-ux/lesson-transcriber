@@ -656,6 +656,8 @@ export default function App() {
   const abortControllers = useRef<Record<string, AbortController>>({});
   const activeTimers = useRef<Record<string, ReturnType<typeof setInterval>>>({});
   const [history, setHistory] = useState<TranscriptionItem[]>(() => readCachedHistory());
+  const historyRef = useRef<TranscriptionItem[]>(history);
+  useEffect(() => { historyRef.current = history; }, [history]);
   // Load files from IndexedDB on mount
   useEffect(() => {
     const loadFiles = async () => {
@@ -1325,7 +1327,7 @@ export default function App() {
     stopElapsedTimer(id);
     activeTimers.current[id] = setInterval(() => {
       setHistory(prev => prev.map(item => item.id === id ? { ...item, elapsedTime: getElapsedTime() } : item));
-    }, 1000);
+    }, 5000);
   };
 
   const updateHistoryItem = async (id: string, updates: Partial<TranscriptionItem>, skipFirestore: boolean = false) => {
@@ -1365,7 +1367,7 @@ export default function App() {
         } else {
           // If updateDoc fails (e.g. document doesn't exist yet), fallback to setDoc with merge
           try {
-            const item = history.find(i => i.id === id);
+            const item = historyRef.current.find(i => i.id === id);
             if (item) {
               await setDoc(
                 doc(db, "transcriptions", id),
@@ -1440,7 +1442,7 @@ export default function App() {
         originalWordCount: inputText.trim().split(/\s+/).filter(w => w.length > 0).length,
         rawWordCount: inputText.trim().split(/\s+/).filter(w => w.length > 0).length,
         approximateWordCount: approxWordCount ?
-        parseInt(approxWordCount) : undefined,
+        parseInt(approxWordCount, 10) : undefined,
         resultWordCount: 0,
         formattedWordCount: 0,
         elapsedTime: 0,
@@ -1495,7 +1497,7 @@ export default function App() {
           (total) => updateHistoryItem(id, { totalChunks: total }),
           undefined,
           (chunks) => updateHistoryItem(id, { processedChunks: chunks }),
-          approxWordCount ? parseInt(approxWordCount) : undefined,
+          approxWordCount ? parseInt(approxWordCount, 10) : undefined,
           abortController.signal,
      
           newItem.speakerNames,
@@ -1529,7 +1531,7 @@ export default function App() {
           transcriptionType,
           originalWordCount: null,
           rawWordCount: undefined,
-          approximateWordCount: approxWordCount ? parseInt(approxWordCount) : undefined,
+          approximateWordCount: approxWordCount ? parseInt(approxWordCount, 10) : undefined,
           resultWordCount: 0,
           formattedWordCount: 0,
           elapsedTime: 0,
