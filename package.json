@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
+    "start": "NODE_ENV=production npx tsx server.ts",
     "build": "vite build",
     "build:functions": "npm --prefix functions run build",
     "preview": "vite preview",

@@ -182,7 +182,12 @@ async function startServer() {
 
   app.use(cors({
     origin: (origin, callback) => {
-      if (!origin || /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
+      // In production the frontend is served from the same origin as the API,
+      // so same-origin requests never trigger CORS. Cross-origin requests are
+      // only allowed from localhost (dev tools, testing).
+      if (process.env.NODE_ENV === 'production') {
+        callback(null, true);
+      } else if (!origin || /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
         callback(null, true);
       } else {
         callback(new Error('CORS: origin not allowed'));
