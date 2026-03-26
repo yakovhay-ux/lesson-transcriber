@@ -592,6 +592,14 @@ const transcribeRawMediaSegments = async (
   let nextWindowIndex = 0;
   let completedSegments = 0;
 
+  // Each gate resolves when the corresponding segment finishes (success or failure).
+  // This enforces chronological ordering: segment N cannot start until segment N-1 has completed.
+  const completionGates = windows.map(() => {
+    let resolve!: () => void;
+    const promise = new Promise<void>(res => { resolve = res; });
+    return { promise, resolve };
+  });
+
   const runWorker = async () => {
     while (nextWindowIndex < windows.length) {
       if (abortSignal?.aborted) {
@@ -602,46 +610,62 @@ const transcribeRawMediaSegments = async (
       nextWindowIndex += 1;
       const window = windows[currentIndex];
 
-      if (onStatus) {
-        onStatus(buildSegmentStatus(window.segmentIndex, windows.length, 'Preparing audio slice...'));
-      }
-
       try {
-        const segmentResult = await transcribeSingleMediaSegment(
-          file,
-          window,
-          windows.length,
-          onStatus,
-          abortSignal
-        );
-
-        completedSegmentResults[currentIndex] = segmentResult;
-        completedSegments += 1;
-      } catch (err: any) {
-        if (err.message === 'AbortError') {
-          throw err;
+        // Block until the previous segment has finished to preserve chronological order.
+        if (currentIndex > 0) {
+          await completionGates[currentIndex - 1].promise;
         }
-        console.error(`[Phase 1] ${getSegmentLogLabel(window)} failed exhaustively. Skipping segment to allow graceful recovery.`, err);
-        completedSegmentResults[currentIndex] = buildRawSegmentResult(window, ` [חסר תמלול למקטע ${currentIndex + 1}] `);
-        completedSegments += 1;
-      }
 
-      const contiguousMergedRawText = getContiguousMergedRawText(completedSegmentResults);
-      const mergedPrefixWordCount = countTranscriptWords(contiguousMergedRawText);
-      const contiguousCompletedSegmentCount = getContiguousCompletedSegmentCount(completedSegmentResults);
+        // Re-check abort after potentially waiting on the gate.
+        if (abortSignal?.aborted) {
+          throw new Error('AbortError');
+        }
 
-      if (contiguousCompletedSegmentCount > currentIndex) {
-        console.log(`[Phase 1] Merged prefix advanced to ${mergedPrefixWordCount} words across ${contiguousCompletedSegmentCount} sequential chunks.`);
-      } else {
-        console.log(`[Phase 1] ${getSegmentLogLabel(window)} completed out of order. Merged prefix remains ${mergedPrefixWordCount} words across ${contiguousCompletedSegmentCount} sequential chunks.`);
-      }
+        if (onStatus) {
+          onStatus(buildSegmentStatus(window.segmentIndex, windows.length, 'Preparing audio slice...'));
+        }
 
-      if (onOriginalText && contiguousMergedRawText) {
-        onOriginalText(contiguousMergedRawText);
-      }
+        try {
+          const segmentResult = await transcribeSingleMediaSegment(
+            file,
+            window,
+            windows.length,
+            onStatus,
+            abortSignal
+          );
 
-      if (onStatus) {
-        onStatus(buildSegmentStatus(window.segmentIndex, windows.length, `${countTranscriptWords(contiguousMergedRawText)} words extracted`));
+          completedSegmentResults[currentIndex] = segmentResult;
+          completedSegments += 1;
+        } catch (err: any) {
+          if (err.message === 'AbortError') {
+            throw err;
+          }
+          console.error(`[Phase 1] ${getSegmentLogLabel(window)} failed exhaustively. Skipping segment to allow graceful recovery.`, err);
+          completedSegmentResults[currentIndex] = buildRawSegmentResult(window, ` [חסר תמלול למקטע ${currentIndex + 1}] `);
+          completedSegments += 1;
+        }
+
+        const contiguousMergedRawText = getContiguousMergedRawText(completedSegmentResults);
+        const mergedPrefixWordCount = countTranscriptWords(contiguousMergedRawText);
+        const contiguousCompletedSegmentCount = getContiguousCompletedSegmentCount(completedSegmentResults);
+
+        if (contiguousCompletedSegmentCount > currentIndex) {
+          console.log(`[Phase 1] Merged prefix advanced to ${mergedPrefixWordCount} words across ${contiguousCompletedSegmentCount} sequential chunks.`);
+        } else {
+          console.log(`[Phase 1] ${getSegmentLogLabel(window)} completed out of order. Merged prefix remains ${mergedPrefixWordCount} words across ${contiguousCompletedSegmentCount} sequential chunks.`);
+        }
+
+        if (onOriginalText && contiguousMergedRawText) {
+          onOriginalText(contiguousMergedRawText);
+        }
+
+        if (onStatus) {
+          onStatus(buildSegmentStatus(window.segmentIndex, windows.length, `${countTranscriptWords(contiguousMergedRawText)} words extracted`));
+        }
+      } finally {
+        // Always resolve the gate — even on AbortError — so that any worker
+        // blocked on this segment's gate can unblock and detect the abort itself.
+        completionGates[currentIndex].resolve();
       }
     }
   };
