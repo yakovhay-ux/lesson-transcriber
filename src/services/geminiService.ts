@@ -346,7 +346,14 @@ const getContiguousCompletedSegmentCount = (segments: Array<RawSegmentResult | u
   return count;
 };
 
-const API_BASE_URL = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
+// On localhost → always talk to the local dev server.
+// On Firebase (or any other remote host) → use the Railway URL baked in at
+// build time via VITE_API_URL. Falls back to same origin if not configured.
+const _isLocal = typeof window !== 'undefined' &&
+  (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
+const API_BASE_URL = _isLocal
+  ? 'http://localhost:3000'
+  : ((import.meta.env.VITE_API_URL as string | undefined) || window.location.origin);
 const SPLIT_MEDIA_URL = `${API_BASE_URL}/api/split-media`;
 const TEMP_CHUNKS_CLEANUP_URL = `${API_BASE_URL}/api/temp-chunks/cleanup`;
 
