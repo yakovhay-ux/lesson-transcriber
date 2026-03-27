@@ -8,6 +8,7 @@ const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const googleProvider = new GoogleAuthProvider();
+googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 // Use localStorage so auth state persists across tabs/restarts without
 // relying on sessionStorage, which causes "missing initial state" errors.

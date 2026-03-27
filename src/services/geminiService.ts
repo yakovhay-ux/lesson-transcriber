@@ -103,15 +103,15 @@ function getErrorMessage(error: unknown): string {
   return typeof error === 'string' ? error : JSON.stringify(error);
 }
 
-const RAW_VERBATIM_TRANSCRIPTION_PROMPT = "You are a forensic transcription engine, not a summarizer. Extract the raw spoken transcript exactly as heard. Keep every stutter, false start, repetition, filler word, pause marker, unfinished sentence, side comment, story detail, and self-correction. Never clean up grammar. Never compress content. Never skip low-confidence speech. If a word is unclear, output the closest phonetic rendering instead of omitting it. Summarizing or omitting content is a catastrophic failure.";
+const RAW_VERBATIM_TRANSCRIPTION_PROMPT = "You are a forensic transcription engine, not a summarizer. Extract the raw spoken transcript exactly as heard. Keep every stutter, false start, repetition, filler word, pause marker, unfinished sentence, side comment, story detail, and self-correction. Never clean up grammar. Never compress content. Never skip low-confidence speech. If a word is unclear, output the closest phonetic rendering instead of omitting it. Summarizing or omitting content is a catastrophic failure. PUNCTUATION BAN: Output raw spoken words only — absolutely no punctuation of any kind: no commas, no periods, no question marks, no exclamation marks, no colons, no semicolons, no quotation marks, no dashes. Words separated by spaces only.";
 
 const RAW_CONTINUATION_PROMPT = "Continue the exact same forensic transcript from the next unheard word. Preserve every stutter, false start, repetition, filler word, hesitation, and digression. If uncertain, write the closest phonetic approximation. Do not summarize, do not clean up, and do not omit anything.";
 
-const RAW_SYSTEM_INSTRUCTION = `${RAW_VERBATIM_TRANSCRIPTION_PROMPT} Dense speech is expected. Prefer noisy-but-complete transcription over neat-but-short transcription.`;
+const RAW_SYSTEM_INSTRUCTION = `${RAW_VERBATIM_TRANSCRIPTION_PROMPT} Dense speech is expected. Prefer noisy-but-complete transcription over neat-but-short transcription. You are a raw audio dump tool — your output must look like an unedited stream of spoken words with zero formatting or punctuation.`;
 
-const RAW_SEGMENT_DURATION_SEC = 3 * 60;
+const RAW_SEGMENT_DURATION_SEC = 2 * 60;
 const RAW_SEGMENT_OVERLAP_SEC = 12;
-const RAW_MAX_OUTPUT_TOKENS = 8192;
+const RAW_MAX_OUTPUT_TOKENS = 16384;
 const RAW_SEGMENT_MODEL = "gemini-3.1-pro-preview";
 const RAW_SEGMENT_CONCURRENCY = 2;
 const RAW_SEGMENT_RETRY_MODELS = [RAW_SEGMENT_MODEL, "gemini-2.5-pro"];
@@ -154,9 +154,9 @@ const normalizeTranscriptWhitespace = (text: string) => text.replace(/\s+/gu, ' 
 
 const getSegmentLogLabel = (window: MediaSegmentWindow) => window.debugLabel || `chunk ${window.segmentIndex + 1}`;
 
-const getChunkWarningThreshold = (window: MediaSegmentWindow) => Math.max(40, Math.floor((window.durationSec / 60) * 45));
+const getChunkWarningThreshold = (window: MediaSegmentWindow) => Math.max(60, Math.floor((window.durationSec / 60) * 100));
 
-const getChunkRetryThreshold = (window: MediaSegmentWindow) => Math.max(20, Math.floor((window.durationSec / 60) * 30));
+const getChunkRetryThreshold = (window: MediaSegmentWindow) => Math.max(40, Math.floor((window.durationSec / 60) * 80));
 
 const appendRawText = (existingText: string, incomingText: string) => {
   const existing = normalizeTranscriptWhitespace(existingText);
@@ -167,8 +167,12 @@ const appendRawText = (existingText: string, incomingText: string) => {
 
   const existingWords = existing.split(' ');
   const incomingWords = incoming.split(' ');
-  const maxOverlap = Math.min(160, existingWords.length, incomingWords.length);
-  const minOverlap = 12;
+  // At up to 250 WPM, 12-second overlap ≈ 50 words; we allow up to 80 to
+  // handle cases where the model transcribes slightly beyond the physical
+  // overlap boundary. Requiring at least 7 consecutive matching words
+  // guards against false-positive deduplication.
+  const maxOverlap = Math.min(80, existingWords.length, incomingWords.length);
+  const minOverlap = 7;
 
   // Build candidate overlap sizes by finding positions in existingWords[-maxOverlap:]
   // where existingWords[i] matches incomingWords[0], then verify the full window.
@@ -296,6 +300,7 @@ If a word is unclear, write the closest phonetic approximation instead of skippi
 Do not summarize. Do not paraphrase. Do not compress. Do not omit examples, stories, or repeated explanations.
 If overlap speech appears at the beginning or end of this segment, keep it verbatim. It will be deduplicated later during merge.
 If the segment begins with intro music, a jingle, or silence before speech starts, output [MUSIC] or [SILENCE] as a placeholder for that portion — then continue transcribing any speech that follows. Never return an empty response; an empty response is always treated as a critical failure.
+STRICT FORMAT RULE: Output raw spoken words separated by spaces only. No punctuation of any kind — no commas, no periods, no question marks, no exclamation marks, no colons, no dashes, no quotation marks. Punctuation causes editing bias and must not appear in this phase.
 Output only the raw spoken text for this segment. A short answer is almost certainly a failure.${stricterWarning}`;
 };
 
