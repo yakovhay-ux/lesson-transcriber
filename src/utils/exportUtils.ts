@@ -6,6 +6,9 @@ export interface ExportItem {
   text: string;
 }
 
+const escapeHtml = (str: string): string =>
+  str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+
 export const exportToGoogleDrive = async (title: string, text: string, token: string): Promise<string | null> => {
   try {
     const metadata = { name: title, mimeType: 'application/vnd.google-apps.document' };
@@ -123,7 +126,7 @@ export const exportToPdf = (filename: string, items: ExportItem[]): boolean => {
     let html = `
       <html dir="rtl" lang="he">
       <head>
-        <title>${filename}</title>
+        <title>${escapeHtml(filename)}</title>
         <style>
           body { font-family: Arial, Helvetica, sans-serif; padding: 20px; line-height: 1.6; color: #333; }
           h1 { color: #1a1a1a; border-bottom: 1px solid #eee; padding-bottom: 10px; margin-top: 0; }
@@ -142,8 +145,8 @@ export const exportToPdf = (filename: string, items: ExportItem[]): boolean => {
       if (index > 0) {
         html += `<div class="page-break"></div>`;
       }
-      html += `<h1>${item.title}</h1>`;
-      html += `<p>${item.text.replace(/</g, '&lt;').replace(/>/g, '&gt;')}</p>`;
+      html += `<h1>${escapeHtml(item.title)}</h1>`;
+      html += `<p>${escapeHtml(item.text)}</p>`;
     });
 
     html += `

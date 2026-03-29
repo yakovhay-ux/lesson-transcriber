@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from "react";
-import { FileAudio, FileText, Loader2, Upload, CheckCircle2, Clock, Link as LinkIcon, Trash2, ChevronDown, ChevronUp, History, RefreshCw, Key, Play, GripVertical, ArrowUpDown, Download, Check, Columns, Music, Video, Copy, Undo2, BookOpen, Users, Sparkles, Edit2, MoreVertical, Share2, MessageCircle, Mail, Printer, Bug, X, Settings, AlertTriangle, Lightbulb, Cloud } from "lucide-react";
+import { FileAudio, FileText, Loader2, Upload, CheckCircle2, Clock, Link as LinkIcon, Trash2, ChevronDown, ChevronUp, History, RefreshCw, Key, Play, GripVertical, ArrowUpDown, Download, Check, Columns, Music, Video, Copy, Undo2, BookOpen, Users, Sparkles, Edit2, MoreVertical, Share2, MessageCircle, Mail, Printer, Bug, X, Settings, AlertTriangle, Lightbulb, Cloud, Archive } from "lucide-react";
 import { Toaster, toast } from 'sonner';
 import { formatLesson, continueTranscription, setApiKey } from "./services/geminiService";
 import { DrivePicker } from "./DrivePicker";
@@ -20,6 +20,7 @@ declare global {
     };
     __appRuntimeErrorListenersRegistered?: boolean;
     __reportRuntimeError?: (type: string, msg: string, err?: unknown) => void;
+    __deferredInstallPrompt?: any;
   }
 }
 
@@ -153,9 +154,20 @@ const downloadJsonFile = (fileName: string, jsonContent: string) => {
   URL.revokeObjectURL(url);
 };
 
+// Firestore document limit is 1MB. To be safe, truncate large string fields.
+const FIRESTORE_MAX_STRING_CHARS = 400_000;
+const LARGE_TEXT_FIELDS = new Set(['resultText', 'formattedText', 'rawText', 'rawContent']);
+
 const sanitizeFirestorePayload = (value: Record<string, unknown>): Record<string, unknown> => {
   return Object.fromEntries(
-    Object.entries(stripNonBackupFields(value)).filter(([, entryValue]) => entryValue !== undefined)
+    Object.entries(stripNonBackupFields(value))
+      .filter(([, entryValue]) => entryValue !== undefined)
+      .map(([k, v]) => [
+        k,
+        LARGE_TEXT_FIELDS.has(k) && typeof v === 'string' && v.length > FIRESTORE_MAX_STRING_CHARS
+          ? v.slice(0, FIRESTORE_MAX_STRING_CHARS)
+          : v,
+      ])
   );
 };
 
@@ -728,11 +740,14 @@ export default function App() {
   const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('asc');
   const [draggedItemId, setDraggedItemId] = useState<string | null>(null);
   const [deferredPrompt, setDeferredPrompt] = useState<any>(null);
-  const [showInstallModal, setShowInstallModal] = useState(false);
   const [showBackupSection, setShowBackupSection] = useState(false);
   const [showFolderDropdown, setShowFolderDropdown] = useState(false);
   const [showFloatingCopyMenu, setShowFloatingCopyMenu] = useState(false);
+  const [showBackupDropdown, setShowBackupDropdown] = useState(false);
   const [selectedItems, setSelectedItems] = useState<Set<string>>(new Set());
+  useEffect(() => {
+    if (selectedItems.size === 0) setShowFloatingCopyMenu(false);
+  }, [selectedItems]);
   const [approxWordCount, setApproxWordCount] = useState<string>("");
   const [activeTab, setActiveTab] = useState<string>('ראשי');
   const [lastFolder, setLastFolder] = useState<string>(() => getLocalStorageItem('lastFolder') || '');
@@ -837,15 +852,27 @@ export default function App() {
     setLocalStorageItem(FOLDER_ORDER_STORAGE_KEY, JSON.stringify(customFolderOrder));
   }, [customFolderOrder]);
   useEffect(() => {
+    // Pick up any prompt captured before React mounted
+    if (window.__deferredInstallPrompt) {
+      setDeferredPrompt(window.__deferredInstallPrompt);
+    }
+
     const handleBeforeInstallPrompt = (e: Event) => {
       e.preventDefault();
+      window.__deferredInstallPrompt = e;
       setDeferredPrompt(e);
+    };
+    const handleAppInstalled = () => {
+      window.__deferredInstallPrompt = null;
+      setDeferredPrompt(null);
     };
 
     window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
+    window.addEventListener('appinstalled', handleAppInstalled);
 
     return () => {
       window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
+      window.removeEventListener('appinstalled', handleAppInstalled);
     };
   }, []);
   useEffect(() => {
@@ -1073,6 +1100,9 @@ export default function App() {
       toast.error('שגיאה בהתנתקות');
     }
   };
+  const isInstalledAsPwa = window.matchMedia('(display-mode: standalone)').matches
+    || (window.navigator as any).standalone === true;
+
   const handleInstallApp = async () => {
     if (deferredPrompt) {
       deferredPrompt.prompt();
@@ -1080,8 +1110,16 @@ export default function App() {
       if (outcome === 'accepted') {
         setDeferredPrompt(null);
       }
-    } else {
-      setShowInstallModal(true);
+    } else if (!isInstalledAsPwa) {
+      const isAndroid = /android/i.test(navigator.userAgent);
+      const isIos = /iphone|ipad|ipod/i.test(navigator.userAgent);
+      if (isAndroid) {
+        toast.info('לחץ על ⋮ בפינה העליונה ← "התקן אפליקציה"', { duration: 5000 });
+      } else if (isIos) {
+        toast.info('לחץ על כפתור השיתוף ⎙ ← "הוסף למסך הבית"', { duration: 5000 });
+      } else {
+        toast.info('לחץ על סמל ההתקנה בשורת הכתובת', { duration: 4000 });
+      }
     }
   };
 
@@ -1166,8 +1204,8 @@ export default function App() {
       const chunk = items.slice(index, index + chunkSize);
 
       chunk.forEach((item) => {
-        const safeItem = stripNonBackupFields(item);
-        batch.set(doc(db, 'transcriptions', item.id), { ...safeItem, uid: user.uid, updatedAt: item.updatedAt ?? item.date ?? Date.now() }, { merge: true });
+        const safeItem = sanitizeFirestorePayload({ ...item, uid: user.uid, updatedAt: item.updatedAt ?? item.date ?? Date.now() });
+        batch.set(doc(db, 'transcriptions', item.id), safeItem, { merge: true });
       });
 
       await batch.commit();
@@ -1912,17 +1950,15 @@ export default function App() {
   
   const handleDriveFileSelected = async (fileUrl: string, fileName: string, fileType: string, token: string) => {
     toast.info('מוריד קובץ מ-Google Drive...', { duration: 4000 });
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 120000); // 2 minute timeout for download
     try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 120000); // 2 minute timeout for download
-
       const res = await fetch(fileUrl, {
         headers: {
           Authorization: `Bearer ${token}`
         },
         signal: controller.signal
       });
-      clearTimeout(timeoutId);
 
       if (!res.ok) {
         throw new Error(`Failed to download: ${res.statusText}`);
@@ -1934,6 +1970,8 @@ export default function App() {
     } catch (error) {
       console.error("Drive download error:", error);
       toast.error('שגיאה בהורדת הקובץ מ-Google Drive. יש לוודא שהקובץ אינו גדול מדי או שהרשת יציבה.');
+    } finally {
+      clearTimeout(timeoutId);
     }
   };
 
@@ -2036,7 +2074,7 @@ export default function App() {
     toast.success("הפריט שוחזר בהצלחה");
   };
 
-  const handleCopyItemToFolder = (id: string, targetFolder: string) => {
+  const handleCopyItemToFolder = async (id: string, targetFolder: string) => {
     const source = historyRef.current.find(i => i.id === id);
     if (!source) return;
     const newItem: TranscriptionItem = {
@@ -2047,6 +2085,12 @@ export default function App() {
       updatedAt: Date.now(),
       title: `${source.title} (עותק)`,
     };
+    if (source.inputType === 'file') {
+      const rawFile = source.rawFile ?? await idbGet(`file_${source.id}`);
+      if (rawFile) {
+        idbSet(`file_${newItem.id}`, rawFile).catch(e => console.error("Failed to copy file to IDB", e));
+      }
+    }
     saveItem(newItem); // saves locally + syncs to Firestore
     toast.success(`עותק נוצר בתיקייה "${targetFolder}"`);
   };
@@ -2126,27 +2170,39 @@ export default function App() {
     }
   };
   const toggleExpandAll = () => {
-    const allExpanded = filteredHistory.length > 0 && filteredHistory.every(item => item.isExpanded);
+    const anyExpanded = filteredHistory.length > 0 && filteredHistory.some(item => item.isExpanded);
     setHistory(prev => prev.map(item => {
       if (filteredHistory.some(fItem => fItem.id === item.id)) {
-        return { ...item, isExpanded: !allExpanded };
+        return { ...item, isExpanded: !anyExpanded };
       }
       return item;
     }));
   };
 
-  const handleCopySelected = (targetFolder: string) => {
-    const newItems: TranscriptionItem[] = Array.from(selectedItems as Set<string>)
+  const handleCopySelected = async (targetFolder: string) => {
+    const sources = Array.from(selectedItems as Set<string>)
       .map(id => historyRef.current.find(i => i.id === id))
-      .filter((i): i is TranscriptionItem => !!i)
-      .map((source, idx) => ({
-        ...source,
-        id: `${Date.now() + idx}${Math.random().toString(36).slice(2, 8)}`,
-        folder: targetFolder,
-        date: Date.now() + idx,
-        updatedAt: Date.now() + idx,
-        title: `${source.title} (עותק)`,
-      }));
+      .filter((i): i is TranscriptionItem => !!i);
+
+    const newItems: TranscriptionItem[] = sources.map((source, idx) => ({
+      ...source,
+      id: `${Date.now() + idx}${Math.random().toString(36).slice(2, 8)}`,
+      folder: targetFolder,
+      date: Date.now() + idx,
+      updatedAt: Date.now() + idx,
+      title: `${source.title} (עותק)`,
+    }));
+
+    // Copy rawFile to IDB under the new IDs for file items
+    await Promise.all(sources.map(async (source, idx) => {
+      if (source.inputType === 'file') {
+        const rawFile = source.rawFile ?? await idbGet(`file_${source.id}`);
+        if (rawFile) {
+          idbSet(`file_${newItems[idx].id}`, rawFile).catch(e => console.error("Failed to copy file to IDB", e));
+        }
+      }
+    }));
+
     // Save each item locally + sync to Firestore
     newItems.forEach(item => saveItem(item));
     setSelectedItems(new Set());
@@ -2267,6 +2323,47 @@ export default function App() {
                 סנכרון
               </button>
             )}
+            <div className="relative">
+              <button
+                onClick={() => setShowBackupDropdown(v => !v)}
+                className="bg-purple-100 text-purple-700 hover:bg-purple-200 text-[9px] md:text-xs font-bold px-1.5 md:px-3 py-0.5 md:py-1.5 rounded flex items-center gap-1 transition-colors shadow-sm"
+                title="גיבוי היסטוריית תמלולים"
+              >
+                <Archive size={10} className="md:w-[14px] md:h-[14px]" /> גיבוי
+              </button>
+              {showBackupDropdown && (
+                <>
+                  <div className="fixed inset-0 z-40" onClick={() => setShowBackupDropdown(false)} />
+                  <div className="absolute left-0 top-full mt-1.5 z-50 bg-white rounded-xl shadow-xl border border-slate-200 p-2 min-w-[175px] flex flex-col gap-0.5" dir="rtl">
+                    <p className="text-[10px] text-slate-400 px-2 pb-1.5 border-b border-slate-100 font-medium">גיבוי היסטוריית תמלולים</p>
+                    <button
+                      onClick={() => { handleExportHistoryBackup(); setShowBackupDropdown(false); }}
+                      disabled={!user || isExportingHistoryBackup || isImportingHistoryBackup}
+                      title={user ? 'הורד גיבוי JSON מהענן' : 'יש להתחבר כדי להוריד גיבוי מהענן'}
+                      className="flex items-center gap-2 px-2 py-1.5 rounded-lg hover:bg-green-50 text-green-700 text-xs font-medium transition-colors disabled:opacity-40 disabled:cursor-not-allowed text-right"
+                    >
+                      {isExportingHistoryBackup ? <Loader2 size={12} className="animate-spin shrink-0" /> : <Download size={12} className="shrink-0" />}
+                      ייצוא JSON
+                    </button>
+                    <button
+                      onClick={() => { openHistoryBackupImport(); setShowBackupDropdown(false); }}
+                      disabled={isExportingHistoryBackup || isImportingHistoryBackup}
+                      className="flex items-center gap-2 px-2 py-1.5 rounded-lg hover:bg-blue-50 text-blue-700 text-xs font-medium transition-colors disabled:opacity-40 disabled:cursor-not-allowed text-right"
+                    >
+                      {isImportingHistoryBackup ? <Loader2 size={12} className="animate-spin shrink-0" /> : <Upload size={12} className="shrink-0" />}
+                      ייבוא JSON
+                    </button>
+                    <input
+                      ref={historyBackupInputRef}
+                      type="file"
+                      accept="application/json,.json"
+                      onChange={handleHistoryBackupImport}
+                      className="hidden"
+                    />
+                  </div>
+                </>
+              )}
+            </div>
             <button 
               onClick={handleConnectKey}
               className="bg-amber-100 text-amber-700 hover:bg-amber-200 text-[9px] md:text-xs font-bold px-1.5 md:px-3 py-0.5 md:py-1.5 rounded flex items-center gap-1 transition-colors shadow-sm"
@@ -2274,45 +2371,14 @@ export default function App() {
             >
               <Key size={10} className="md:w-[14px] md:h-[14px]" /> מפתח API
             </button>
-            <button
-              onClick={handleInstallApp}
-              className="bg-blue-100 text-blue-700 hover:bg-blue-200 text-[9px] md:text-xs font-bold px-1.5 md:px-3 py-0.5 md:py-1.5 rounded flex items-center gap-1 transition-colors shadow-sm"
-              title="התקן כאפליקציה על המכשיר"
-            >
-              <Download size={10} className="md:w-[14px] md:h-[14px]" /> התקן אפליקציה
-            </button>
-
-            {showInstallModal && (
-              <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" onClick={() => setShowInstallModal(false)}>
-                <div className="bg-white rounded-2xl shadow-2xl max-w-sm w-full p-6 text-right" dir="rtl" onClick={e => e.stopPropagation()}>
-                  <h2 className="text-lg font-bold text-slate-800 mb-1">התקנת האפליקציה</h2>
-                  <p className="text-sm text-slate-500 mb-4">בחר את הדפדפן שלך:</p>
-                  <div className="space-y-3 text-sm text-slate-700">
-                    <div className="bg-blue-50 rounded-xl p-3">
-                      <p className="font-bold mb-1">🌐 Chrome (מחשב)</p>
-                      <p>לחץ על <span className="font-mono bg-white px-1 rounded">⋮</span> בפינה הימנית העליונה ← <strong>"התקן את מסדר התמלולים"</strong></p>
-                    </div>
-                    <div className="bg-blue-50 rounded-xl p-3">
-                      <p className="font-bold mb-1">📱 Chrome (נייד)</p>
-                      <p>לחץ על <span className="font-mono bg-white px-1 rounded">⋮</span> ← <strong>"הוסף למסך הבית"</strong></p>
-                    </div>
-                    <div className="bg-orange-50 rounded-xl p-3">
-                      <p className="font-bold mb-1">🍎 Safari (iPhone/iPad)</p>
-                      <p>לחץ על כפתור <strong>השיתוף</strong> <span className="font-mono bg-white px-1 rounded">⎙</span> ← <strong>"הוסף למסך הבית"</strong></p>
-                    </div>
-                    <div className="bg-purple-50 rounded-xl p-3">
-                      <p className="font-bold mb-1">🦊 Firefox / Edge</p>
-                      <p>לחץ על סמל <strong>הבית</strong> בשורת הכתובת ← <strong>"התקן"</strong></p>
-                    </div>
-                  </div>
-                  <button
-                    onClick={() => setShowInstallModal(false)}
-                    className="mt-5 w-full bg-blue-600 hover:bg-blue-700 text-white font-bold py-2.5 rounded-xl transition-colors"
-                  >
-                    הבנתי
-                  </button>
-                </div>
-              </div>
+            {!isInstalledAsPwa && (
+              <button
+                onClick={handleInstallApp}
+                className="bg-blue-100 text-blue-700 hover:bg-blue-200 text-[9px] md:text-xs font-bold px-1.5 md:px-3 py-0.5 md:py-1.5 rounded flex items-center gap-1 transition-colors shadow-sm"
+                title="התקן כאפליקציה נפרדת על המכשיר"
+              >
+                <Download size={10} className="md:w-[14px] md:h-[14px]" /> התקן
+              </button>
             )}
             
             
@@ -2441,61 +2507,6 @@ if ('serviceWorker' in navigator) {
             </button>
           </div>
         )}
-
-        {/* Input Section */}
-        <div className="rounded-xl border border-slate-200 bg-white/85 shadow-sm overflow-hidden" dir="rtl">
-          <button
-            className="w-full flex items-center justify-between px-3 py-2 text-right"
-            onClick={() => setShowBackupSection(v => !v)}
-          >
-            <span className="text-[10px] md:text-xs text-slate-400 flex items-center gap-1">
-              {showBackupSection ? '▲' : '▼'} {showBackupSection ? 'סגור' : 'פתח'}
-            </span>
-            <div className="text-right">
-              <p className="text-xs md:text-sm font-bold text-slate-700">גיבוי היסטוריית תמלולים</p>
-            </div>
-          </button>
-          {showBackupSection && (
-            <div className="flex flex-wrap items-center justify-between gap-2 px-3 pb-2 border-t border-slate-100">
-              <p className="text-[10px] md:text-xs text-slate-500 w-full text-right pt-1">הורדה וייבוא של היסטוריית התמלולים בפורמט JSON.</p>
-              <div className="flex flex-wrap items-center gap-1.5 w-full justify-end">
-                <button
-                  onClick={handleExportHistoryBackup}
-                  disabled={!user || isExportingHistoryBackup || isImportingHistoryBackup}
-                  title={user ? 'הורד גיבוי JSON מהענן' : 'יש להתחבר כדי להוריד גיבוי מהענן'}
-                  className="bg-green-100 text-green-700 hover:bg-green-200 disabled:opacity-50 disabled:cursor-not-allowed text-[10px] md:text-xs font-bold px-2.5 md:px-3 py-1.5 rounded flex items-center gap-1 transition-colors shadow-sm"
-                >
-                  {isExportingHistoryBackup ? (
-                    <Loader2 size={12} className="animate-spin md:w-[14px] md:h-[14px]" />
-                  ) : (
-                    <Download size={12} className="md:w-[14px] md:h-[14px]" />
-                  )}
-                  גיבוי JSON
-                </button>
-                <button
-                  onClick={openHistoryBackupImport}
-                  disabled={isExportingHistoryBackup || isImportingHistoryBackup}
-                  title="ייבא גיבוי JSON מהמחשב"
-                  className="bg-blue-100 text-blue-700 hover:bg-blue-200 disabled:opacity-50 disabled:cursor-not-allowed text-[10px] md:text-xs font-bold px-2.5 md:px-3 py-1.5 rounded flex items-center gap-1 transition-colors shadow-sm"
-                >
-                  {isImportingHistoryBackup ? (
-                    <Loader2 size={12} className="animate-spin md:w-[14px] md:h-[14px]" />
-                  ) : (
-                    <Upload size={12} className="md:w-[14px] md:h-[14px]" />
-                  )}
-                  ייבוא JSON
-                </button>
-                <input
-                  ref={historyBackupInputRef}
-                  type="file"
-                  accept="application/json,.json"
-                  onChange={handleHistoryBackupImport}
-                  className="hidden"
-                />
-              </div>
-            </div>
-          )}
-        </div>
 
         <div className="work-panel bg-white p-2 md:p-6 rounded-xl md:rounded-2xl shadow-sm border border-slate-200">
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4 md:gap-6">
@@ -3485,16 +3496,6 @@ setWizardStep(1); }}
           setShowDebugModal(true);
         }}
       />
-      <button 
-        onClick={() => setShowDebugModal(true)}
-        className="fixed bottom-2 left-2 rounded-full border border-slate-200 bg-white/95 px-3 py-2 text-xs font-bold text-slate-700 shadow-sm transition-colors hover:bg-slate-50 hover:text-red-600 z-50"
-        title="יומן שגיאות"
-       >
-        <span className="flex items-center gap-2">
-          <Bug className="w-4 h-4" />
-          יומן שגיאות
-        </span>
-      </button>
     </div>
   );
 }
@@ -3867,7 +3868,7 @@ text-slate-400 hover:text-slate-700 hover:bg-sky-50 rounded-md md:rounded-lg tra
 shadow-sm"
                     title="העלה קובץ מחדש"
                   >
-                    <Upload size={10} className="md:w-3 md:h-3" /><span class="hidden md:inline"> העלה קובץ</span>
+                    <Upload size={10} className="md:w-3 md:h-3" /><span className="hidden md:inline"> העלה קובץ</span>
                   </button>
                    {item.originalText && (
                     <button 
@@ -3903,7 +3904,7 @@ font-medium">שגיאה</span>
                      className="text-[8px] md:text-[10px] font-medium text-white bg-blue-500 hover:bg-blue-600 px-1 md:px-1.5 py-0.5 rounded md:rounded-md transition-colors flex items-center gap-0.5 md:gap-1 shadow-sm"
                     title="העלה קובץ מחדש"
                   >
-                    <Upload size={10} className="md:w-3 md:h-3" /><span class="hidden md:inline"> העלה קובץ</span>
+                    <Upload size={10} className="md:w-3 md:h-3" /><span className="hidden md:inline"> העלה קובץ</span>
                    </button>
                   {item.originalText && (
                     <button 
@@ -3969,7 +3970,7 @@ onRestart(); }}
                   className="text-[8px] md:text-[10px] font-medium text-white bg-blue-500 hover:bg-blue-600 px-1 md:px-1.5 py-0.5 rounded md:rounded-md transition-colors flex items-center gap-0.5 md:gap-1 shadow-sm"
                    title="העלה קובץ מחדש"
                 >
-                  <Upload size={10} className="md:w-3 md:h-3" /><span class="hidden md:inline"> העלה קובץ</span>
+                  <Upload size={10} className="md:w-3 md:h-3" /><span className="hidden md:inline"> העלה קובץ</span>
                 </button>
                 {item.originalText && (
                    <button 

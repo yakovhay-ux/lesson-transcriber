@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 
 // Minimal type declarations for dynamically-loaded Google APIs (gapi + GSI).
 declare global {
@@ -63,19 +63,29 @@ interface DrivePickerProps {
 export const DrivePicker: React.FC<DrivePickerProps> = ({ onFileSelected, disabled }) => {
   const [pickerApiLoaded, setPickerApiLoaded] = useState(false);
   const [tokenClient, setTokenClient] = useState<GsiTokenClient | null>(null);
+  const pickerApiLoadedRef = useRef(false);
+  const onFileSelectedRef = useRef(onFileSelected);
+  useEffect(() => { onFileSelectedRef.current = onFileSelected; }, [onFileSelected]);
 
   useEffect(() => {
+    const injectedScripts: HTMLScriptElement[] = [];
+
     // Load the Google Picker API
     const loadGapi = () => {
+      const onPickerLoaded = () => {
+        pickerApiLoadedRef.current = true;
+        setPickerApiLoaded(true);
+      };
       if (window.gapi) {
-        window.gapi.load('picker', () => setPickerApiLoaded(true));
+        window.gapi.load('picker', onPickerLoaded);
       } else {
         const script = document.createElement('script');
         script.src = 'https://apis.google.com/js/api.js';
         script.onload = () => {
-          window.gapi.load('picker', () => setPickerApiLoaded(true));
+          window.gapi.load('picker', onPickerLoaded);
         };
         document.body.appendChild(script);
+        injectedScripts.push(script);
       }
     };
 
@@ -91,7 +101,12 @@ export const DrivePicker: React.FC<DrivePickerProps> = ({ onFileSelected, disabl
               console.error('GSI Error:', response.error);
               return;
             }
-            createPicker(response.access_token);
+            // Use ref so we always read current pickerApiLoaded, not a stale closure
+            if (!pickerApiLoadedRef.current) {
+              console.error('Picker API not loaded yet');
+              return;
+            }
+            createPickerWithToken(response.access_token);
           },
         });
         setTokenClient(client);
@@ -104,23 +119,25 @@ export const DrivePicker: React.FC<DrivePickerProps> = ({ onFileSelected, disabl
         script.src = 'https://accounts.google.com/gsi/client';
         script.onload = () => initClient();
         document.body.appendChild(script);
+        injectedScripts.push(script);
       }
     };
 
     loadGapi();
     loadGsi();
+
+    return () => {
+      injectedScripts.forEach(s => s.parentNode?.removeChild(s));
+    };
   }, []);
 
   const handleOpenPicker = () => {
     if (!tokenClient) return;
     // Request an access token; this will prompt the user to choose account if needed
-    tokenClient.requestAccessToken({ prompt: '' });
+    tokenClient.requestAccessToken({ prompt: 'select_account' });
   };
 
-  const createPicker = (accessToken: string) => {
-    if (!pickerApiLoaded) return;
-
-    // ViewId.DOCS allows all files to be shown without filtering by mimeType
+  const createPickerWithToken = (accessToken: string) => {
     const view = new window.google.picker.DocsView(window.google.picker.ViewId.DOCS)
       .setIncludeFolders(true);
 
@@ -128,23 +145,19 @@ export const DrivePicker: React.FC<DrivePickerProps> = ({ onFileSelected, disabl
       .addView(view)
       .setOAuthToken(accessToken)
       .setAppId(APP_ID)
-      .setCallback((data: PickerCallbackData) => pickerCallback(data, accessToken))
+      .setCallback((data: PickerCallbackData) => {
+        if (data.action === window.google.picker.Action.PICKED) {
+          const doc = data[window.google.picker.Response.DOCUMENTS][0];
+          const fileId = doc[window.google.picker.Document.ID];
+          const fileName = doc[window.google.picker.Document.NAME];
+          const mimeType = doc[window.google.picker.Document.MIME_TYPE];
+          const fileUrl = `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`;
+          onFileSelectedRef.current(fileUrl, fileName, mimeType || 'application/octet-stream', accessToken);
+        }
+      })
       .build();
 
     picker.setVisible(true);
-  };
-
-  const pickerCallback = (data: PickerCallbackData, accessToken: string) => {
-    if (data.action === window.google.picker.Action.PICKED) {
-      const document = data[window.google.picker.Response.DOCUMENTS][0];
-      const fileId = document[window.google.picker.Document.ID];
-      const fileName = document[window.google.picker.Document.NAME];
-      const mimeType = document[window.google.picker.Document.MIME_TYPE];
-      
-      const fileUrl = `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`;
-      
-      onFileSelected(fileUrl, fileName, mimeType || 'application/octet-stream', accessToken);
-    }
   };
 
   const handleDriveClick = (e: React.MouseEvent) => {
