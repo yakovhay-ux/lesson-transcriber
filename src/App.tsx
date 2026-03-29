@@ -731,6 +731,7 @@ export default function App() {
   const [showInstallModal, setShowInstallModal] = useState(false);
   const [showBackupSection, setShowBackupSection] = useState(false);
   const [showFolderDropdown, setShowFolderDropdown] = useState(false);
+  const [showFloatingCopyMenu, setShowFloatingCopyMenu] = useState(false);
   const [selectedItems, setSelectedItems] = useState<Set<string>>(new Set());
   const [approxWordCount, setApproxWordCount] = useState<string>("");
   const [activeTab, setActiveTab] = useState<string>('ראשי');
@@ -933,8 +934,15 @@ export default function App() {
       // 2. Listen for changes in Firestore with retry logic
       let retryCount = 0;
       let retryTimeout: NodeJS.Timeout;
-      
+      // Track the active listener so retries cancel the previous one (no leak).
+      let activeUnsubscribe: (() => void) | null = null;
+
       const setupSync = () => {
+        // Cancel any previous listener before creating a new one.
+        if (activeUnsubscribe) {
+          activeUnsubscribe();
+          activeUnsubscribe = null;
+        }
         const q = query(collection(db, "transcriptions"), where("uid", "==", user.uid));
         const unsubscribe = onSnapshot(
           q,
@@ -968,7 +976,7 @@ export default function App() {
               console.warn('Firestore quota exceeded or unavailable. Retrying...', error);
               if (retryCount < 5) {
                 retryCount++;
-                const backoffMs = Math.min(1000 * Math.pow(2, retryCount), 30000); // Exponential backoff
+                const backoffMs = Math.min(1000 * Math.pow(2, retryCount), 30000);
                 retryTimeout = setTimeout(() => setupSync(), backoffMs);
               }
             } else {
@@ -977,15 +985,16 @@ export default function App() {
             }
           }
         );
-        return () => {
-          clearTimeout(retryTimeout);
-          unsubscribe();
-        };
+        activeUnsubscribe = unsubscribe;
       };
-      
-      const unsubscribe = setupSync();
 
-      return () => unsubscribe();
+      setupSync();
+
+      return () => {
+        clearTimeout(retryTimeout);
+        if (activeUnsubscribe) activeUnsubscribe();
+        activeUnsubscribe = null;
+      };
     } else {
       // Load from local storage when logged out
       setHistory(readCachedHistory());
@@ -1538,7 +1547,16 @@ export default function App() {
           newItem.lessonSpeaker,
           newItem.lessonTopic
         );
-        updateHistoryItem(id, { status: 'completed', statusMsg: null });
+        // Flush final resultText to Firestore — included with status so isCriticalUpdate
+        // bypasses the 15-second throttle and guarantees the text reaches the cloud.
+        const finalItem = historyRef.current.find(i => i.id === id);
+        updateHistoryItem(id, {
+          status: 'completed',
+          statusMsg: null,
+          resultText: finalItem?.resultText ?? '',
+          formattedText: finalItem?.formattedText ?? '',
+          resultWordCount: finalItem?.resultWordCount ?? 0,
+        });
       } catch (err: any) {
         if (err.name === 'AbortError' || err.message === 'AbortError') {
           updateHistoryItem(id, { status: 'error', error: 'העיבוד הופסק על ידי המשתמש', statusMsg: null });
@@ -1688,7 +1706,8 @@ export default function App() {
         item.lessonTopic
       );
 
-      updateHistoryItem(id, { status: 'completed', statusMsg: null });
+      const finalItemC = historyRef.current.find(i => i.id === id);
+      updateHistoryItem(id, { status: 'completed', statusMsg: null, resultText: finalItemC?.resultText ?? '', formattedText: finalItemC?.formattedText ?? '', resultWordCount: finalItemC?.resultWordCount ?? 0 });
     } catch (err: any) {
       if (err.name === 'AbortError' || err.message === 'AbortError') {
         updateHistoryItem(id, { status: 'error', error: 'העיבוד הופסק על ידי המשתמש', statusMsg: null });
@@ -1748,7 +1767,8 @@ export default function App() {
         item.lessonSpeaker,
         item.lessonTopic
       );
-      updateHistoryItem(id, { status: 'completed', statusMsg: null });
+      const finalItemR = historyRef.current.find(i => i.id === id);
+      updateHistoryItem(id, { status: 'completed', statusMsg: null, resultText: finalItemR?.resultText ?? '', formattedText: finalItemR?.formattedText ?? '', resultWordCount: finalItemR?.resultWordCount ?? 0 });
     } catch (err: any) {
       if (err.name === 'AbortError' || err.message === 'AbortError') {
         updateHistoryItem(id, { status: 'error', error: 'העיבוד הופסק על ידי המשתמש', statusMsg: null });
@@ -1837,7 +1857,8 @@ export default function App() {
  
         item.lessonTopic
       );
-      updateHistoryItem(id, { status: 'completed', statusMsg: null });
+      const finalItemP = historyRef.current.find(i => i.id === id);
+      updateHistoryItem(id, { status: 'completed', statusMsg: null, resultText: finalItemP?.resultText ?? '', formattedText: finalItemP?.formattedText ?? '', resultWordCount: finalItemP?.resultWordCount ?? 0 });
     } catch (err: any) {
       if (err.name === 'AbortError' || err.message === 'AbortError') {
         updateHistoryItem(id, { status: 'error', error: 'העיבוד הופסק על ידי המשתמש', statusMsg: null });
@@ -2020,13 +2041,13 @@ export default function App() {
     if (!source) return;
     const newItem: TranscriptionItem = {
       ...source,
-      id: `${Date.now()}${Math.random().toString(36).slice(2, 7)}`,
+      id: `${Date.now()}${Math.random().toString(36).slice(2, 8)}`,
       folder: targetFolder,
       date: Date.now(),
       updatedAt: Date.now(),
       title: `${source.title} (עותק)`,
     };
-    setHistory(prev => [newItem, ...prev]);
+    saveItem(newItem); // saves locally + syncs to Firestore
     toast.success(`עותק נוצר בתיקייה "${targetFolder}"`);
   };
 
@@ -2118,15 +2139,16 @@ export default function App() {
     const newItems: TranscriptionItem[] = Array.from(selectedItems as Set<string>)
       .map(id => historyRef.current.find(i => i.id === id))
       .filter((i): i is TranscriptionItem => !!i)
-      .map(source => ({
+      .map((source, idx) => ({
         ...source,
-        id: `${Date.now()}${Math.random().toString(36).slice(2, 7)}`,
+        id: `${Date.now() + idx}${Math.random().toString(36).slice(2, 8)}`,
         folder: targetFolder,
-        date: Date.now(),
-        updatedAt: Date.now(),
+        date: Date.now() + idx,
+        updatedAt: Date.now() + idx,
         title: `${source.title} (עותק)`,
       }));
-    setHistory(prev => [...newItems, ...prev]);
+    // Save each item locally + sync to Firestore
+    newItems.forEach(item => saveItem(item));
     setSelectedItems(new Set());
     toast.success(`${newItems.length} פריטים הועתקו לתיקייה "${targetFolder}"`);
   };
@@ -3412,23 +3434,28 @@ setWizardStep(1); }}
           <div className="pointer-events-auto bg-slate-800 text-white rounded-2xl shadow-2xl px-3 py-2 flex items-center gap-2 flex-wrap justify-center max-w-sm w-full border border-slate-700">
             <span className="text-xs font-bold text-slate-300">☑️ {selectedItems.size} נבחרו</span>
             <div className="w-px h-4 bg-slate-600" />
-            <div className="relative group">
+            <div className="relative">
               <button
                 className="flex items-center gap-1 text-xs font-medium bg-blue-600 hover:bg-blue-500 px-2.5 py-1.5 rounded-lg transition-colors"
-                onClick={() => {}}
+                onClick={() => setShowFloatingCopyMenu(v => !v)}
               >
                 <Copy size={12} /> העתק ל...
               </button>
-              <div className="absolute bottom-full mb-1 right-0 bg-white text-slate-800 rounded-xl shadow-xl border border-slate-200 py-1 min-w-[140px] hidden group-focus-within:block group-hover:block z-50" dir="rtl">
-                {['ראשי', ...allFolders].filter(f => f !== activeTab).map(f => (
-                  <button key={f}
-                    onClick={() => handleCopySelected(f)}
-                    className="w-full text-right px-3 py-2 text-sm hover:bg-slate-50 flex items-center gap-2"
-                  >
-                    <Copy size={11} className="text-slate-400" /> {f}
-                  </button>
-                ))}
-              </div>
+              {showFloatingCopyMenu && (
+                <>
+                  <div className="fixed inset-0 z-40" onClick={() => setShowFloatingCopyMenu(false)} />
+                  <div className="absolute bottom-full mb-1 right-0 bg-white text-slate-800 rounded-xl shadow-xl border border-slate-200 py-1 min-w-[140px] z-50" dir="rtl">
+                    {['ראשי', ...allFolders].filter(f => f !== activeTab).map(f => (
+                      <button key={f}
+                        onClick={() => { handleCopySelected(f); setShowFloatingCopyMenu(false); }}
+                        className="w-full text-right px-3 py-2 text-sm hover:bg-slate-50 flex items-center gap-2"
+                      >
+                        <Copy size={11} className="text-slate-400" /> {f}
+                      </button>
+                    ))}
+                  </div>
+                </>
+              )}
             </div>
             <button
               onClick={() => { setItemsToShare(history.filter(i => selectedItems.has(i.id))); setShowShareModal(true); }}
