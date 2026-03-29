@@ -3676,12 +3676,12 @@ const HistoryCard: React.FC<{
       onDragEnd={onDragEnd}
     >
       {/* Card Header (Always visible) */}
-      <div 
-        className={`p-1 md:p-2 flex flex-row items-center justify-between gap-1 md:gap-3 cursor-pointer hover:bg-slate-50 transition-colors ${item.isExpanded 
-? 'border-b border-slate-100' : ''}`}
+      <div
+        className={`cursor-pointer hover:bg-slate-50 transition-colors ${item.isExpanded ? 'border-b border-slate-100' : ''}`}
         onClick={onToggle}
         dir="rtl"
       >
+        <div className="p-1 md:p-2 flex flex-row items-center justify-between gap-1 md:gap-3">
         <div className="flex items-center gap-1.5 md:gap-2 w-full md:w-auto justify-between md:justify-start">
           <div className="flex gap-1 md:gap-1.5 items-center">
             {onToggleSelect && (
@@ -3815,45 +3815,6 @@ text-slate-400 hover:text-slate-700 hover:bg-sky-50 rounded-md md:rounded-lg tra
             }}
           />
 
-          {item.status === 'processing' && (
-            <div className="flex flex-col gap-1 w-full">
-              {(() => {
-                const seg = parseSegmentProgress(item.statusMsg);
-                const pct = seg ? Math.round((seg.current / seg.total) * 100) : null;
-                return seg ? (
-                  <div className="w-full" dir="rtl">
-                    <div className="flex justify-between items-center mb-0.5">
-                      <span className="text-[8px] md:text-[10px] text-blue-700 font-medium">
-                        מקטע {seg.current} מתוך {seg.total}
-                      </span>
-                      <span className="text-[8px] md:text-[10px] text-blue-500 font-bold">{pct}%</span>
-                    </div>
-                    <div className="w-full bg-blue-100 rounded-full h-1.5">
-                      <div
-                        className="bg-blue-500 h-1.5 rounded-full transition-all duration-500"
-                        style={{ width: `${pct}%` }}
-                      />
-                    </div>
-                  </div>
-                ) : null;
-              })()}
-              <div className="flex items-center gap-1 md:gap-1.5">
-                <div className="flex items-center gap-0.5 md:gap-1 text-blue-600 bg-blue-50 px-1 md:px-1.5 py-0.5 rounded md:rounded-md">
-                  <Loader2 size={10} className="md:w-3 md:h-3 animate-spin" />
-                  <span className="text-[8px] md:text-[10px] font-medium">
-                    {item.statusMsg || 'מעבד...'}
-                  </span>
-                </div>
-                <button
-                  onClick={(e) => { e.stopPropagation(); onAbort(); }}
-                  className="text-[8px] md:text-[10px] font-medium text-red-600 bg-red-50 hover:bg-red-100 px-1 md:px-1.5 py-0.5 rounded md:rounded-md transition-colors border border-red-100"
-                  title="עצור עיבוד"
-                >
-                  עצור עיבוד
-                </button>
-              </div>
-            </div>
-          )}
           {item.status === 'idle' && (
             <div className="flex items-center gap-1 md:gap-1.5">
               <div className="flex items-center gap-0.5 md:gap-1 text-slate-600 bg-sky-50 px-1 md:px-1.5 py-0.5 rounded md:rounded-md">
@@ -4048,6 +4009,37 @@ item.elapsedTime > 0) && (
             }`}>{item.resultWordCount.toLocaleString()}</span>
           </div>
         </div>
+        </div>
+        {item.status === 'processing' && (
+          <div className="px-2 pb-2 flex flex-col gap-1.5" dir="rtl">
+            {(() => {
+              const seg = parseSegmentProgress(item.statusMsg);
+              const pct = seg ? Math.round((seg.current / seg.total) * 100) : null;
+              return seg ? (
+                <div className="w-full">
+                  <div className="flex justify-between items-center mb-0.5">
+                    <span className="text-[8px] md:text-[10px] text-blue-700 font-medium">מקטע {seg.current} מתוך {seg.total}</span>
+                    <span className="text-[8px] md:text-[10px] text-blue-500 font-bold">{pct}%</span>
+                  </div>
+                  <div className="w-full bg-blue-100 rounded-full h-1.5">
+                    <div className="bg-blue-500 h-1.5 rounded-full transition-all duration-500" style={{ width: `${pct}%` }} />
+                  </div>
+                </div>
+              ) : null;
+            })()}
+            <div className="flex items-center gap-1 md:gap-1.5">
+              <div className="flex items-center gap-0.5 md:gap-1 text-blue-600 bg-blue-50 px-1 md:px-1.5 py-0.5 rounded md:rounded-md min-w-0 overflow-hidden">
+                <Loader2 size={10} className="md:w-3 md:h-3 animate-spin shrink-0" />
+                <span className="text-[8px] md:text-[10px] font-medium truncate">{item.statusMsg || 'מעבד...'}</span>
+              </div>
+              <button
+                onClick={(e) => { e.stopPropagation(); onAbort(); }}
+                className="text-[8px] md:text-[10px] font-medium text-red-600 bg-red-50 hover:bg-red-100 px-1 md:px-1.5 py-0.5 rounded md:rounded-md transition-colors border border-red-100 shrink-0"
+                title="עצור עיבוד"
+              >עצור עיבוד</button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Full-width Progress Bar */}

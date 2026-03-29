@@ -13,10 +13,16 @@ declare global {
         };
       };
       picker: {
-        DocsView: new (viewId: string) => { setIncludeFolders: (val: boolean) => typeof this };
-        ViewId: { DOCS: string };
+        DocsView: new (viewId?: string) => {
+          setIncludeFolders: (val: boolean) => typeof this;
+          setParent: (id: string) => typeof this;
+          setEnableDrives: (val: boolean) => typeof this;
+        };
+        ViewId: { DOCS: string; FOLDERS: string };
+        Feature: { SUPPORT_DRIVES: string };
         PickerBuilder: new () => {
           addView: (view: unknown) => typeof this;
+          enableFeature: (feature: string) => typeof this;
           setOAuthToken: (token: string) => typeof this;
           setAppId: (id: string) => typeof this;
           setCallback: (cb: (data: PickerCallbackData) => void) => typeof this;
@@ -138,11 +144,20 @@ export const DrivePicker: React.FC<DrivePickerProps> = ({ onFileSelected, disabl
   };
 
   const createPickerWithToken = (accessToken: string) => {
-    const view = new window.google.picker.DocsView(window.google.picker.ViewId.DOCS)
-      .setIncludeFolders(true);
+    // "My Drive" personal view — starts from the user's root folder
+    const myDriveView = new window.google.picker.DocsView(window.google.picker.ViewId.DOCS)
+      .setIncludeFolders(true)
+      .setParent('root');
+
+    // Shared Drives view (Google Workspace team drives)
+    const sharedDrivesView = new window.google.picker.DocsView(window.google.picker.ViewId.DOCS)
+      .setIncludeFolders(true)
+      .setEnableDrives(true);
 
     const picker = new window.google.picker.PickerBuilder()
-      .addView(view)
+      .addView(myDriveView)
+      .addView(sharedDrivesView)
+      .enableFeature(window.google.picker.Feature.SUPPORT_DRIVES)
       .setOAuthToken(accessToken)
       .setAppId(APP_ID)
       .setCallback((data: PickerCallbackData) => {

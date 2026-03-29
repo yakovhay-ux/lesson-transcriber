@@ -23,7 +23,7 @@ export const BACKEND_DEFAULTS = {
   formatTranscriptTaskQueueId: 'format-transcript-jobs',
   storageRoot: 'uploads',
   chunkDurationSec: 8 * 60,
-  chunkOverlapSec: 30,
+  chunkOverlapSec: 5,
   chunkFormat: 'mp3',
   processingVersion: 'phase5-raw-extraction-v1',
   geminiDefaultModel: 'gemini-1.5-flash',
