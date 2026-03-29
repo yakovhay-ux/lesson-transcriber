@@ -112,9 +112,9 @@ const RAW_SYSTEM_INSTRUCTION = `${RAW_VERBATIM_TRANSCRIPTION_PROMPT} Dense speec
 const RAW_SEGMENT_DURATION_SEC = 2 * 60;
 const RAW_SEGMENT_OVERLAP_SEC = 12;
 const RAW_MAX_OUTPUT_TOKENS = 16384;
-const RAW_SEGMENT_MODEL = "gemini-3.1-pro-preview";
+const RAW_SEGMENT_MODEL = "gemini-2.5-pro";
 const RAW_SEGMENT_CONCURRENCY = 2;
-const RAW_SEGMENT_RETRY_MODELS = [RAW_SEGMENT_MODEL, "gemini-2.5-pro"];
+const RAW_SEGMENT_RETRY_MODELS = ["gemini-2.5-pro", "gemini-2.0-flash", "gemini-1.5-pro-002"];
 const RAW_SEGMENT_MAX_VALIDATION_ATTEMPTS = 2;
 const RAW_SEGMENT_RECOVERY_MIN_DURATION_SEC = 120;
 const RAW_SEGMENT_RECOVERY_OVERLAP_SEC = 8;
@@ -167,11 +167,11 @@ const appendRawText = (existingText: string, incomingText: string) => {
 
   const existingWords = existing.split(' ');
   const incomingWords = incoming.split(' ');
-  // At up to 250 WPM, 12-second overlap ≈ 50 words; we allow up to 80 to
-  // handle cases where the model transcribes slightly beyond the physical
-  // overlap boundary. Requiring at least 7 consecutive matching words
-  // guards against false-positive deduplication.
-  const maxOverlap = Math.min(80, existingWords.length, incomingWords.length);
+  // The model sometimes re-transcribes up to ~60 seconds of prior audio,
+  // producing overlaps of 100-200 words at 200 WPM. We scan up to 200 words
+  // back to catch these long duplications. Requiring 7 consecutive matching
+  // words prevents accidental false-positive deduplication.
+  const maxOverlap = Math.min(200, existingWords.length, incomingWords.length);
   const minOverlap = 7;
 
   // Build candidate overlap sizes by finding positions in existingWords[-maxOverlap:]
@@ -850,9 +850,9 @@ async function generateContentWithRetry(
       if (Array.isArray(fallbackModels) && fallbackModels.length > 0) {
         modelToUse = fallbackModels[Math.min(retries, fallbackModels.length - 1)];
       } else if (retries >= 6) {
-        modelToUse = "gemini-flash-latest";
+        modelToUse = "gemini-1.5-pro-002";
       } else if (retries >= 3) {
-        modelToUse = "gemini-3.1-flash-lite-preview";
+        modelToUse = "gemini-2.0-flash";
       }
 
       console.info(`[TranscriptionDiag] Starting ${diagnosticLabel}, attempt ${retries + 1}/${maxRetries + 1}, model=${modelToUse}`);
@@ -1012,11 +1012,11 @@ Context: ${context}`;
 
   while (true) {
     try {
-      let modelToUse = "gemini-3-flash-preview";
+      let modelToUse = "gemini-2.5-flash";
       if (retries >= 4) {
-        modelToUse = "gemini-flash-latest";
+        modelToUse = "gemini-1.5-pro-002";
       } else if (retries >= 2) {
-        modelToUse = "gemini-3.1-flash-lite-preview";
+        modelToUse = "gemini-2.0-flash";
       }
       
       const responsePromise = getAI().models.generateContent({
@@ -1309,7 +1309,7 @@ export async function formatLesson(
           }
 
           chunkTextResult = await generateContentWithRetry(
-            "gemini-3-flash-preview",
+            "gemini-2.5-flash",
             { parts: [{ text: chunk }] },
             chunkConfig,
             onStatus,

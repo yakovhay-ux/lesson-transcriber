@@ -73,7 +73,7 @@ interface ShareModalProps {
   items: TranscriptionItem[];
 }
 
-const APP_VERSION = '5.29';
+const APP_VERSION = '5.32';
 const HISTORY_STORAGE_KEY = 'transcriptionHistory';
 const IS_LOCAL_SERVER = typeof window !== 'undefined' &&
   (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
