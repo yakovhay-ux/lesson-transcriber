@@ -177,7 +177,7 @@ export const formatMergedTranscript = onTaskDispatched(
       maxConcurrentDispatches: 2,
     },
     memory: '2GiB',
-    timeoutSeconds: 3600, // 1 hour for huge documents
+    timeoutSeconds: 1800, // 30 minutes max (Firebase Functions v2 limit)
     cpu: 2,
     secrets: [GEMINI_API_KEY],
   },

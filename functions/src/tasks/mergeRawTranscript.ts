@@ -21,8 +21,9 @@ import type {
 const adminApp = getApps().length > 0 ? getApp() : initializeApp();
 const storage = getStorage(adminApp);
 
-const MIN_OVERLAP_MATCH_WORDS = 12;
+const MIN_OVERLAP_MATCH_WORDS = 8;
 const MAX_OVERLAP_SEARCH_WORDS = 180;
+const FUZZY_MATCH_THRESHOLD = 0.8;
 const RAW_ARTIFACT_ID_PREFIX = 'raw';
 
 const normalizeWhitespace = (text: string) => text.replace(/\s+/gu, ' ').trim();
@@ -39,22 +40,32 @@ const buildPreviewText = (text: string, maxChars: number = 500) => {
   return normalized.length <= maxChars ? normalized : `${normalized.slice(0, maxChars)}...`;
 };
 
-const findExactOverlapWordCount = (previousText: string, nextText: string) => {
+// Strips punctuation and lowercases a word for fuzzy comparison.
+// Hebrew prefixes (ו/ה/ב/כ/ל/מ/ש) are intentionally preserved to avoid
+// corrupting valid words — the 80% threshold handles minor prefix variations.
+const normalizeWordForFuzzy = (word: string): string =>
+  word.replace(/[.,;:!?"״"''()\[\]{}*–—\-«»]/gu, '').toLowerCase();
+
+// Finds the largest sliding window [MAX_OVERLAP_SEARCH_WORDS → MIN_OVERLAP_MATCH_WORDS]
+// where ≥80% of words in the tail of previousText fuzzy-match the head of nextText.
+// Returns the word count to remove from nextText, or 0 if no confident overlap found.
+const findFuzzyOverlapWordCount = (previousText: string, nextText: string): number => {
   const previousWords = toWords(previousText);
   const nextWords = toWords(nextText);
   const maxComparableWords = Math.min(MAX_OVERLAP_SEARCH_WORDS, previousWords.length, nextWords.length);
 
   for (let wordCount = maxComparableWords; wordCount >= MIN_OVERLAP_MATCH_WORDS; wordCount -= 1) {
-    let isMatch = true;
+    let matchCount = 0;
 
     for (let index = 0; index < wordCount; index += 1) {
-      if (previousWords[previousWords.length - wordCount + index] !== nextWords[index]) {
-        isMatch = false;
-        break;
+      const prevWord = normalizeWordForFuzzy(previousWords[previousWords.length - wordCount + index]);
+      const nextWord = normalizeWordForFuzzy(nextWords[index]);
+      if (prevWord.length > 0 && prevWord === nextWord) {
+        matchCount += 1;
       }
     }
 
-    if (isMatch) {
+    if (matchCount / wordCount >= FUZZY_MATCH_THRESHOLD) {
       return wordCount;
     }
   }
@@ -129,18 +140,18 @@ const mergeRawChunkTexts = (chunks: AudioChunkDocument[]) => {
       });
     }
 
-    const exactOverlapWords = findExactOverlapWordCount(mergedText, chunkText);
-    if (exactOverlapWords >= MIN_OVERLAP_MATCH_WORDS) {
+    const fuzzyOverlapWords = findFuzzyOverlapWordCount(mergedText, chunkText);
+    if (fuzzyOverlapWords >= MIN_OVERLAP_MATCH_WORDS) {
       warnings.add('overlap_removed');
-      totalRemovedWords += exactOverlapWords;
+      totalRemovedWords += fuzzyOverlapWords;
       overlapDiagnostics.push({
-        type: 'exact-overlap-removed',
+        type: 'fuzzy-overlap-removed',
         previousChunkId: chunks[index - 1].chunkId,
         currentChunkId: chunk.chunkId,
-        removedWords: exactOverlapWords,
+        removedWords: fuzzyOverlapWords,
       });
 
-      const trimmedChunkText = removeLeadingWords(chunkText, exactOverlapWords);
+      const trimmedChunkText = removeLeadingWords(chunkText, fuzzyOverlapWords);
       mergedText = trimmedChunkText ? `${mergedText} ${trimmedChunkText}` : mergedText;
       return;
     }
