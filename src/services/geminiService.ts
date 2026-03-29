@@ -910,14 +910,7 @@ async function generateContentWithRetry(
         if (onStatus) {
           const attempt = retries;
           const MAX_RETRIES = maxRetries;
-          const sanitizedErrorMsg = errorMsg.length > 50 ? errorMsg.substring(0, 50) + "..." : errorMsg;
-          if (errorMsg.includes("429") || errorMsg.includes("quota")) {
-            onStatus(`עומס זמני בשרת (Quota). עובר למודל גיבוי וממתין ${delay / 1000} שניות... (ניסיון ${attempt}/${MAX_RETRIES})`);
-          } else if (errorMsg.includes("503") || errorMsg.includes("overloaded")) {
-             onStatus(`השרת עמוס מעט. עובר למודל חלופי... ממתין ${delay / 1000} שניות (ניסיון ${attempt}/${MAX_RETRIES})`);
-          } else {
-             onStatus(`יוזם ניסיון חוזר למקטע... ממתין ${delay / 1000} שניות (ניסיון ${attempt}/${MAX_RETRIES}). [חיווי: ${sanitizedErrorMsg}]`);
-          }
+          onStatus(`מנסה שוב... (${attempt}/${MAX_RETRIES})`);
         }
         await sleep(delay);
         delay += 10000; // Add 10 seconds each retry

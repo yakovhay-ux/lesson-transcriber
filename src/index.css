@@ -7,18 +7,18 @@
 }
 
 :root {
-  --surface-bg: #f3efe7;
-  --surface-alt: #fbfaf7;
-  --surface-muted: #ece6dc;
-  --panel-border: #d8ddd7;
-  --panel-border-strong: #c3ccc9;
-  --neutral-50: #f8f6f2;
-  --neutral-100: #eee9e1;
-  --neutral-200: #ddd7ce;
-  --neutral-500: #716c63;
-  --neutral-600: #59554d;
-  --neutral-700: #433f39;
-  --neutral-800: #25231f;
+  --surface-bg: #eef0f4;
+  --surface-alt: #f5f6f8;
+  --surface-muted: #e0e4e9;
+  --panel-border: #cdd2d9;
+  --panel-border-strong: #b4bcc6;
+  --neutral-50: #f4f5f7;
+  --neutral-100: #e8eaed;
+  --neutral-200: #d2d6db;
+  --neutral-500: #64748b;
+  --neutral-600: #475569;
+  --neutral-700: #334155;
+  --neutral-800: #1e293b;
   --accent-50: #edf2f3;
   --accent-100: #dbe4e6;
   --accent-200: #c3d0d3;
@@ -63,9 +63,9 @@ body {
   @apply text-slate-900 antialiased;
   min-height: 100vh;
   background:
-    radial-gradient(circle at top right, rgb(55 86 96 / 0.14), transparent 28%),
-    radial-gradient(circle at 12% 0%, rgb(166 123 72 / 0.1), transparent 20%),
-    linear-gradient(180deg, #fbfaf7 0%, #f2eee6 100%);
+    radial-gradient(circle at top right, rgb(100 116 139 / 0.10), transparent 28%),
+    radial-gradient(circle at 12% 0%, rgb(148 163 184 / 0.08), transparent 20%),
+    linear-gradient(180deg, #f5f7fa 0%, #eaecf0 100%);
   color-scheme: light;
   direction: rtl;
   text-align: right;
@@ -86,10 +86,10 @@ body {
 
 .app-header {
   overflow: hidden;
-  border: 1px solid rgb(195 204 201 / 0.6);
+  border: 1px solid rgb(180 188 198 / 0.7);
   border-radius: 28px;
-  background: linear-gradient(180deg, rgb(255 255 255 / 0.94) 0%, rgb(249 247 241 / 0.98) 100%);
-  box-shadow: 0 24px 60px rgb(29 50 56 / 0.08), 0 6px 18px rgb(29 50 56 / 0.05);
+  background: linear-gradient(180deg, rgb(255 255 255 / 0.96) 0%, rgb(244 246 249 / 0.99) 100%);
+  box-shadow: 0 24px 60px rgb(30 41 59 / 0.08), 0 6px 18px rgb(30 41 59 / 0.05);
 }
 
 .app-header::before {

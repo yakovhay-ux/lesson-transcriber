@@ -77,6 +77,18 @@ const APP_VERSION = '5.32';
 const HISTORY_STORAGE_KEY = 'transcriptionHistory';
 const IS_LOCAL_SERVER = typeof window !== 'undefined' &&
   (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
+
+/** Parses "Processing segment 9 of 39..." → { current: 9, total: 39 } */
+const parseSegmentProgress = (msg: string | null): { current: number; total: number } | null => {
+  if (!msg) return null;
+  const m = msg.match(/(\d+)\s+מתוך\s+(\d+)|segment\s+(\d+)\s+of\s+(\d+)/i);
+  if (!m) return null;
+  const current = parseInt(m[1] ?? m[3], 10);
+  const total   = parseInt(m[2] ?? m[4], 10);
+  return Number.isFinite(current) && Number.isFinite(total) && total > 0
+    ? { current, total }
+    : null;
+};
 const API_KEY_STORAGE_KEY = 'gemini_api_key';
 const FOLDER_ORDER_STORAGE_KEY = 'customFolderOrder';
 const INTERRUPTED_PROCESSING_ERROR = 'העיבוד הופסק באמצע';
@@ -716,9 +728,12 @@ export default function App() {
   const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('asc');
   const [draggedItemId, setDraggedItemId] = useState<string | null>(null);
   const [deferredPrompt, setDeferredPrompt] = useState<any>(null);
+  const [showInstallModal, setShowInstallModal] = useState(false);
+  const [showBackupSection, setShowBackupSection] = useState(false);
   const [selectedItems, setSelectedItems] = useState<Set<string>>(new Set());
   const [approxWordCount, setApproxWordCount] = useState<string>("");
   const [activeTab, setActiveTab] = useState<string>('ראשי');
+  const [lastFolder, setLastFolder] = useState<string>(() => getLocalStorageItem('lastFolder') || '');
   const [showMoveMenu, setShowMoveMenu] = useState(false);
   const [isCreatingTab, setIsCreatingTab] = useState(false);
   const [newTabName, setNewTabName] = useState("");
@@ -1049,11 +1064,14 @@ export default function App() {
     }
   };
   const handleInstallApp = async () => {
-    if (!deferredPrompt) return;
-    deferredPrompt.prompt();
-    const { outcome } = await deferredPrompt.userChoice;
-    if (outcome === 'accepted') {
-      setDeferredPrompt(null);
+    if (deferredPrompt) {
+      deferredPrompt.prompt();
+      const { outcome } = await deferredPrompt.userChoice;
+      if (outcome === 'accepted') {
+        setDeferredPrompt(null);
+      }
+    } else {
+      setShowInstallModal(true);
     }
   };
 
@@ -1996,6 +2014,21 @@ export default function App() {
     toast.success("הפריט שוחזר בהצלחה");
   };
 
+  const handleCopyItemToFolder = (id: string, targetFolder: string) => {
+    const source = historyRef.current.find(i => i.id === id);
+    if (!source) return;
+    const newItem: TranscriptionItem = {
+      ...source,
+      id: `${Date.now()}${Math.random().toString(36).slice(2, 7)}`,
+      folder: targetFolder,
+      date: Date.now(),
+      updatedAt: Date.now(),
+      title: `${source.title} (עותק)`,
+    };
+    setHistory(prev => [newItem, ...prev]);
+    toast.success(`עותק נוצר בתיקייה "${targetFolder}"`);
+  };
+
   const abortTask = (id: string) => {
     if (abortControllers.current[id]) {
       abortControllers.current[id].abort();
@@ -2172,12 +2205,12 @@ export default function App() {
     return `${m}:${s}`;
   };
   return (
-    <div className="app-shell min-h-screen bg-sky-50 text-slate-900 font-sans selection:bg-[#dbe4e6] selection:text-[#1d3238] p-2 md:p-4 lg:p-8">
+    <div className="app-shell min-h-screen bg-sky-50 text-slate-900 font-sans selection:bg-[#dbe4e6] selection:text-[#1d3238] p-1.5 md:p-4 lg:p-8">
       <Toaster position="bottom-center" />
-      <div className="w-full mx-auto max-w-[1720px] space-y-4 md:space-y-8">
+      <div className="w-full mx-auto max-w-[1720px] space-y-2 md:space-y-8">
         
         {/* Header */}
-        <header className="app-header text-center space-y-1 md:space-y-4 relative z-10 pt-0 md:pt-4 px-4 md:px-8 pb-0 md:pb-8">
+        <header className="app-header text-center space-y-0.5 md:space-y-4 relative z-10 pt-0 md:pt-4 px-2 md:px-8 pb-0 md:pb-8">
           <div className="absolute top-0 right-0 flex flex-wrap justify-end gap-1 md:gap-2 z-20 w-full md:w-auto">
             {user && (
               <button 
@@ -2201,14 +2234,45 @@ export default function App() {
             >
               <Key size={10} className="md:w-[14px] md:h-[14px]" /> מפתח API
             </button>
-            {deferredPrompt && (
-              <button 
-                onClick={handleInstallApp}
-                className="bg-blue-100 text-blue-700 hover:bg-blue-200 text-[9px] md:text-xs font-bold px-1.5 md:px-3 py-0.5 md:py-1.5 rounded flex items-center gap-1 transition-colors shadow-sm"
-                title="התקן כאפליקציה על המחשב"
-              >
-                <Download size={10} className="md:w-[14px] md:h-[14px]" /> התקן אפליקציה
-              </button>
+            <button
+              onClick={handleInstallApp}
+              className="bg-blue-100 text-blue-700 hover:bg-blue-200 text-[9px] md:text-xs font-bold px-1.5 md:px-3 py-0.5 md:py-1.5 rounded flex items-center gap-1 transition-colors shadow-sm"
+              title="התקן כאפליקציה על המכשיר"
+            >
+              <Download size={10} className="md:w-[14px] md:h-[14px]" /> התקן אפליקציה
+            </button>
+
+            {showInstallModal && (
+              <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" onClick={() => setShowInstallModal(false)}>
+                <div className="bg-white rounded-2xl shadow-2xl max-w-sm w-full p-6 text-right" dir="rtl" onClick={e => e.stopPropagation()}>
+                  <h2 className="text-lg font-bold text-slate-800 mb-1">התקנת האפליקציה</h2>
+                  <p className="text-sm text-slate-500 mb-4">בחר את הדפדפן שלך:</p>
+                  <div className="space-y-3 text-sm text-slate-700">
+                    <div className="bg-blue-50 rounded-xl p-3">
+                      <p className="font-bold mb-1">🌐 Chrome (מחשב)</p>
+                      <p>לחץ על <span className="font-mono bg-white px-1 rounded">⋮</span> בפינה הימנית העליונה ← <strong>"התקן את מסדר התמלולים"</strong></p>
+                    </div>
+                    <div className="bg-blue-50 rounded-xl p-3">
+                      <p className="font-bold mb-1">📱 Chrome (נייד)</p>
+                      <p>לחץ על <span className="font-mono bg-white px-1 rounded">⋮</span> ← <strong>"הוסף למסך הבית"</strong></p>
+                    </div>
+                    <div className="bg-orange-50 rounded-xl p-3">
+                      <p className="font-bold mb-1">🍎 Safari (iPhone/iPad)</p>
+                      <p>לחץ על כפתור <strong>השיתוף</strong> <span className="font-mono bg-white px-1 rounded">⎙</span> ← <strong>"הוסף למסך הבית"</strong></p>
+                    </div>
+                    <div className="bg-purple-50 rounded-xl p-3">
+                      <p className="font-bold mb-1">🦊 Firefox / Edge</p>
+                      <p>לחץ על סמל <strong>הבית</strong> בשורת הכתובת ← <strong>"התקן"</strong></p>
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => setShowInstallModal(false)}
+                    className="mt-5 w-full bg-blue-600 hover:bg-blue-700 text-white font-bold py-2.5 rounded-xl transition-colors"
+                  >
+                    הבנתי
+                  </button>
+                </div>
+              </div>
             )}
             
             
@@ -2255,15 +2319,15 @@ export default function App() {
               </div>
             )}
           </div>
-          <div className="mx-auto flex w-fit max-w-full flex-row-reverse items-center justify-center gap-2 md:gap-3" dir="rtl">
-            <div className="inline-flex shrink-0 items-center justify-center w-10 h-10 md:w-14 md:h-14 rounded-xl md:rounded-[1.4rem] bg-blue-500 text-white shadow-[0_18px_44px_rgba(32,58,66,0.18)] ring-1 ring-white/70">
-               <FileText className="w-4 h-4 md:w-6 md:h-6" />
+          <div className="mx-auto flex w-fit max-w-full flex-row-reverse items-center justify-center gap-1.5 md:gap-3" dir="rtl">
+            <div className="inline-flex shrink-0 items-center justify-center w-7 h-7 md:w-14 md:h-14 rounded-lg md:rounded-[1.4rem] bg-blue-500 text-white shadow-[0_18px_44px_rgba(32,58,66,0.18)] ring-1 ring-white/70">
+               <FileText className="w-3.5 h-3.5 md:w-6 md:h-6" />
             </div>
             <div className="flex min-w-0 flex-col items-end text-right">
-              <h1 className="whitespace-nowrap text-xl md:text-4xl font-semibold tracking-tight leading-none text-slate-900" dir="rtl">
+              <h1 className="whitespace-nowrap text-base md:text-4xl font-semibold tracking-tight leading-none text-slate-900" dir="rtl">
                 מסדר התמלולים <span className="text-blue-600">החכם v{APP_VERSION}</span>
               </h1>
-              <span className="mt-1 w-fit text-[10px] md:text-xs bg-blue-100 text-blue-800 px-2.5 py-0.5 rounded-full font-medium">גרסה {APP_VERSION}</span>
+              <span className="mt-0.5 w-fit text-[9px] md:text-xs bg-blue-100 text-blue-800 px-2 py-0.5 rounded-full font-medium">גרסה {APP_VERSION}</span>
             </div>
           </div>
            <p className="hidden md:block text-base text-slate-600 max-w-2xl mx-auto leading-relaxed px-4" dir="rtl">
@@ -2316,7 +2380,7 @@ if ('serviceWorker' in navigator) {
         >
           {/* Right Side (Input) */}
           <div className={`${history.length > 0 ?
-'w-full lg:w-[var(--right-pane-width)] lg:sticky lg:top-8 lg:pl-4' : 'max-w-5xl mx-auto w-full'} space-y-4 md:space-y-8 shrink-0 ${history.length > 0 && mainTab === 'history' ?
+'w-full lg:w-[var(--right-pane-width)] lg:sticky lg:top-8 lg:pl-4' : 'max-w-5xl mx-auto w-full'} space-y-2 md:space-y-8 shrink-0 ${history.length > 0 && mainTab === 'history' ?
 'hidden lg:block' : ''}`}>
             {!hasApiKey && (
           <div className="bg-amber-50 border border-amber-200 p-3 md:p-4 rounded-xl flex flex-col sm:flex-row items-center justify-between gap-2 md:gap-4 shadow-sm" dir="rtl">
@@ -2339,56 +2403,67 @@ if ('serviceWorker' in navigator) {
         )}
 
         {/* Input Section */}
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white/85 px-3 py-2 shadow-sm" dir="rtl">
-          <div className="text-right">
-            <p className="text-sm font-bold text-slate-700">גיבוי היסטוריית תמלולים</p>
-            <p className="text-[10px] md:text-xs text-slate-500">הורדה וייבוא של היסטוריית התמלולים בפורמט JSON.</p>
-          </div>
-          <div className="flex flex-wrap items-center gap-1.5">
-            <button
-              onClick={handleExportHistoryBackup}
-              disabled={!user || isExportingHistoryBackup || isImportingHistoryBackup}
-              title={user ? 'הורד גיבוי JSON מהענן' : 'יש להתחבר כדי להוריד גיבוי מהענן'}
-              className="bg-green-100 text-green-700 hover:bg-green-200 disabled:opacity-50 disabled:cursor-not-allowed text-[10px] md:text-xs font-bold px-2.5 md:px-3 py-1.5 rounded flex items-center gap-1 transition-colors shadow-sm"
-            >
-              {isExportingHistoryBackup ? (
-                <Loader2 size={12} className="animate-spin md:w-[14px] md:h-[14px]" />
-              ) : (
-                <Download size={12} className="md:w-[14px] md:h-[14px]" />
-              )}
-              גיבוי JSON
-            </button>
-            <button
-              onClick={openHistoryBackupImport}
-              disabled={isExportingHistoryBackup || isImportingHistoryBackup}
-              title="ייבא גיבוי JSON מהמחשב"
-              className="bg-blue-100 text-blue-700 hover:bg-blue-200 disabled:opacity-50 disabled:cursor-not-allowed text-[10px] md:text-xs font-bold px-2.5 md:px-3 py-1.5 rounded flex items-center gap-1 transition-colors shadow-sm"
-            >
-              {isImportingHistoryBackup ? (
-                <Loader2 size={12} className="animate-spin md:w-[14px] md:h-[14px]" />
-              ) : (
-                <Upload size={12} className="md:w-[14px] md:h-[14px]" />
-              )}
-              ייבוא JSON
-            </button>
-            <input
-              ref={historyBackupInputRef}
-              type="file"
-              accept="application/json,.json"
-              onChange={handleHistoryBackupImport}
-              className="hidden"
-            />
-          </div>
+        <div className="rounded-xl border border-slate-200 bg-white/85 shadow-sm overflow-hidden" dir="rtl">
+          <button
+            className="w-full flex items-center justify-between px-3 py-2 text-right"
+            onClick={() => setShowBackupSection(v => !v)}
+          >
+            <span className="text-[10px] md:text-xs text-slate-400 flex items-center gap-1">
+              {showBackupSection ? '▲' : '▼'} {showBackupSection ? 'סגור' : 'פתח'}
+            </span>
+            <div className="text-right">
+              <p className="text-xs md:text-sm font-bold text-slate-700">גיבוי היסטוריית תמלולים</p>
+            </div>
+          </button>
+          {showBackupSection && (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3 pb-2 border-t border-slate-100">
+              <p className="text-[10px] md:text-xs text-slate-500 w-full text-right pt-1">הורדה וייבוא של היסטוריית התמלולים בפורמט JSON.</p>
+              <div className="flex flex-wrap items-center gap-1.5 w-full justify-end">
+                <button
+                  onClick={handleExportHistoryBackup}
+                  disabled={!user || isExportingHistoryBackup || isImportingHistoryBackup}
+                  title={user ? 'הורד גיבוי JSON מהענן' : 'יש להתחבר כדי להוריד גיבוי מהענן'}
+                  className="bg-green-100 text-green-700 hover:bg-green-200 disabled:opacity-50 disabled:cursor-not-allowed text-[10px] md:text-xs font-bold px-2.5 md:px-3 py-1.5 rounded flex items-center gap-1 transition-colors shadow-sm"
+                >
+                  {isExportingHistoryBackup ? (
+                    <Loader2 size={12} className="animate-spin md:w-[14px] md:h-[14px]" />
+                  ) : (
+                    <Download size={12} className="md:w-[14px] md:h-[14px]" />
+                  )}
+                  גיבוי JSON
+                </button>
+                <button
+                  onClick={openHistoryBackupImport}
+                  disabled={isExportingHistoryBackup || isImportingHistoryBackup}
+                  title="ייבא גיבוי JSON מהמחשב"
+                  className="bg-blue-100 text-blue-700 hover:bg-blue-200 disabled:opacity-50 disabled:cursor-not-allowed text-[10px] md:text-xs font-bold px-2.5 md:px-3 py-1.5 rounded flex items-center gap-1 transition-colors shadow-sm"
+                >
+                  {isImportingHistoryBackup ? (
+                    <Loader2 size={12} className="animate-spin md:w-[14px] md:h-[14px]" />
+                  ) : (
+                    <Upload size={12} className="md:w-[14px] md:h-[14px]" />
+                  )}
+                  ייבוא JSON
+                </button>
+                <input
+                  ref={historyBackupInputRef}
+                  type="file"
+                  accept="application/json,.json"
+                  onChange={handleHistoryBackupImport}
+                  className="hidden"
+                />
+              </div>
+            </div>
+          )}
         </div>
 
-        <div className="work-panel bg-white p-3 md:p-6 rounded-xl md:rounded-2xl shadow-sm border border-slate-200">
+        <div className="work-panel bg-white p-2 md:p-6 rounded-xl md:rounded-2xl shadow-sm border border-slate-200">
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4 md:gap-6">
             
             {/* File Input */}
-            <div 
-className="flex flex-col h-full order-1 md:order-2">
+            <div className="flex flex-col h-full order-1 md:order-2">
               <div className="flex items-center justify-between mb-2">
-                <div className="w-1/3">
+                <div className="w-1/3 hidden md:block">
                   <DrivePicker onFileSelected={handleDriveFileSelected} />
                 </div>
                 <div className="flex items-center gap-2">
@@ -2396,28 +2471,34 @@ className="flex flex-col h-full order-1 md:order-2">
                   <FileAudio size={16} className="text-blue-600" />
                 </div>
               </div>
-              <div 
-                className={`flex-grow border-2 border-dashed rounded-lg md:rounded-xl p-4 md:p-6 flex flex-col items-center justify-center gap-2 transition-colors cursor-pointer min-h-[160px] ${isDragging ?
+
+              {/* Mobile: two compact buttons */}
+              <div className="flex md:hidden gap-2 mb-2" dir="rtl">
+                <button
+                  onClick={() => fileInputRef.current?.click()}
+                  className="flex-1 flex items-center justify-center gap-2 py-3 rounded-xl bg-slate-100 hover:bg-slate-200 border border-slate-300 text-slate-700 font-medium text-sm transition-colors"
+                >
+                  <Upload size={16} /> העלאת קובץ
+                </button>
+                <div className="flex-1">
+                  <DrivePicker onFileSelected={handleDriveFileSelected} />
+                </div>
+              </div>
+              {!IS_LOCAL_SERVER && (
+                <p className="md:hidden text-[10px] text-amber-600 mb-2 bg-amber-50 rounded px-2 py-1 border border-amber-200 text-right">
+                  ⚠️ קבצי שמע/וידאו מעל ~20MB דורשים הפעלה מהמחשב
+                </p>
+              )}
+
+              {/* Desktop: dashed drop zone */}
+              <div
+                className={`hidden md:flex flex-grow border-2 border-dashed rounded-xl p-6 flex-col items-center justify-center gap-2 transition-colors cursor-pointer min-h-[160px] ${isDragging ?
 'border-blue-500 bg-blue-50' : 'border-slate-300 hover:border-blue-400 hover:bg-slate-50'}`}
                 onClick={() => fileInputRef.current?.click()}
                 onDragOver={onDragOver}
                 onDragLeave={onDragLeave}
                 onDrop={onDrop}
               >
-                <input 
-                  type="file" 
-                  ref={fileInputRef}
-                  onChange={(e) => {
-                    if (e.target.files && e.target.files.length > 0) {
-                       handleFilesAdded(Array.from(e.target.files));
-                      e.target.value = '';
-// Reset input
-                    }
-                  }}
-                  accept="audio/*,video/*,.pdf,.txt,.doc,.docx,.rtf"
-                  multiple
-                  className="hidden"
-                 />
                 <div className={`w-10 h-10 rounded-full flex items-center justify-center mb-1 transition-colors ${isDragging ?
 'bg-blue-100 text-blue-600' : 'bg-sky-50 text-slate-500'}`}>
                   <Upload size={20} />
@@ -2432,6 +2513,19 @@ className="flex flex-col h-full order-1 md:order-2">
                   )}
                 </div>
               </div>
+              <input
+                type="file"
+                ref={fileInputRef}
+                onChange={(e) => {
+                  if (e.target.files && e.target.files.length > 0) {
+                    handleFilesAdded(Array.from(e.target.files));
+                    e.target.value = '';
+                  }
+                }}
+                accept="audio/*,video/*,.pdf,.txt,.doc,.docx,.rtf"
+                multiple
+                className="hidden"
+              />
             </div>
 
             {/* Text Input */}
@@ -2488,30 +2582,37 @@ setIsWizardOpen(true); }}
 'hidden lg:block' : ''}`}>
             <div className="flex flex-col md:flex-row gap-2 md:gap-6" dir="rtl">
             {/* Sidebar Tabs */}
-            <div className="w-full md:w-48 shrink-0 flex flex-col gap-2 md:gap-3 pb-2 md:pb-0 md:pl-4 overflow-x-auto hide-scrollbar">
-              <div className="flex flex-wrap md:flex-col gap-1.5 md:gap-3 w-full pb-1 md:pb-0">
-                <button 
-                   onClick={() => setActiveTab('all')} 
-                  className={`whitespace-nowrap shrink-0 w-fit md:w-full text-right px-1.5 py-0.5 md:px-4 md:py-3 text-[11px] md:text-base font-medium transition-all rounded-lg flex items-center justify-center md:justify-between gap-1 md:gap-2 border shadow-sm ${activeTab === 'all' ?
+            <div className="w-full md:w-48 shrink-0 flex flex-col gap-2 md:gap-3 pb-2 md:pb-0 md:pl-4">
+              <div className="flex flex-col gap-1 md:gap-3 w-full">
+                {lastFolder && lastFolder !== activeTab && (
+                  <button
+                    onClick={() => { setActiveTab(lastFolder); }}
+                    className="w-full text-right px-3 py-2 md:px-4 md:py-3 text-sm md:text-base font-medium transition-all rounded-lg flex items-center justify-between gap-2 border border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100 shadow-sm"
+                  >
+                    <span className="flex items-center gap-1.5"><span className="text-xs">🕐</span> האחרון</span>
+                    <span className="text-[10px] md:text-xs px-1.5 py-0.5 rounded-full font-bold bg-amber-200 text-amber-900 truncate max-w-[80px]">{lastFolder}</span>
+                  </button>
+                )}
+                <button
+                  onClick={() => setActiveTab('all')}
+                  className={`w-full text-right px-3 py-2 md:px-4 md:py-3 text-sm md:text-base font-medium transition-all rounded-lg flex items-center justify-between gap-2 border shadow-sm ${activeTab === 'all' ?
 'bg-blue-50 border-blue-200 text-blue-800' : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50 hover:border-slate-300'}`}
                 >
                   <span>הכל</span>
                   <span className={`text-[10px] md:text-xs px-1.5 md:px-2 py-0.5 rounded-full font-bold ${activeTab === 'all' ?
 'bg-blue-200 text-blue-900' : 'bg-sky-50 text-slate-600'}`}>{history.filter(i => i.folder !== 'פח אשפה').length}</span>
                 </button>
-                <button 
-                  onClick={() => setActiveTab('ראשי')} 
-                  className={`whitespace-nowrap shrink-0 w-fit md:w-full text-right px-1.5 py-0.5 md:px-4 md:py-3 text-[11px] md:text-base font-medium transition-all rounded-lg flex items-center justify-center md:justify-between gap-1 
-md:gap-2 border shadow-sm ${activeTab === 'ראשי' ? 'bg-blue-50 border-blue-200 text-blue-800' : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50 hover:border-slate-300'}`}
+                <button
+                  onClick={() => setActiveTab('ראשי')}
+                  className={`w-full text-right px-3 py-2 md:px-4 md:py-3 text-sm md:text-base font-medium transition-all rounded-lg flex items-center justify-between gap-2 border shadow-sm ${activeTab === 'ראשי' ? 'bg-blue-50 border-blue-200 text-blue-800' : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50 hover:border-slate-300'}`}
                 >
                   <span>ראשי</span>
                   <span className={`text-[10px] md:text-xs px-1.5 md:px-2 py-0.5 rounded-full font-bold ${activeTab === 'ראשי' ?
 'bg-blue-200 text-blue-900' : 'bg-sky-50 text-slate-600'}`}>{history.filter(i => (i.folder || 'ראשי') === 'ראשי').length}</span>
                 </button>
-                <button 
-                  onClick={() => setActiveTab('processing')} 
-                  className={`whitespace-nowrap shrink-0 w-fit md:w-full text-right px-1.5 py-0.5 md:px-4 md:py-3 text-[11px] md:text-base font-medium transition-all rounded-lg flex items-center justify-center md:justify-between 
-gap-1 md:gap-2 border shadow-sm ${activeTab === 'processing' ? 'bg-blue-50 border-blue-200 text-blue-800' : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50 hover:border-slate-300'}`}
+                <button
+                  onClick={() => setActiveTab('processing')}
+                  className={`w-full text-right px-3 py-2 md:px-4 md:py-3 text-sm md:text-base font-medium transition-all rounded-lg flex items-center justify-between gap-2 border shadow-sm ${activeTab === 'processing' ? 'bg-blue-50 border-blue-200 text-blue-800' : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50 hover:border-slate-300'}`}
                 >
                   <span>פעילים</span>
                   <span className={`text-[10px] md:text-xs px-1.5 md:px-2 py-0.5 rounded-full font-bold ${activeTab === 'processing' ?
@@ -2546,7 +2647,7 @@ newOrder.splice(draggedIndex, 1);
                       setDraggedTab(null);
 }}
                     onDragEnd={() => setDraggedTab(null)}
-                    className={`relative whitespace-nowrap shrink-0 w-fit md:w-full flex items-center justify-between gap-0.5 md:gap-1 transition-all rounded-lg border shadow-sm cursor-grab active:cursor-grabbing ${activeTab === folder ?
+                    className={`relative w-full flex items-center justify-between gap-0.5 md:gap-1 transition-all rounded-lg border shadow-sm cursor-grab active:cursor-grabbing ${activeTab === folder ?
 'bg-blue-50 border-blue-200 text-blue-800' : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50 hover:border-slate-300'} ${draggedTab === folder ?
 'opacity-50' : ''}`}
                   >
@@ -2572,9 +2673,8 @@ newOrder.splice(draggedIndex, 1);
                     ) : (
                        <>
                         <button 
-                          onClick={() => setActiveTab(folder)} 
-                          className="flex-1 text-right px-1.5 
-py-0.5 md:px-4 md:py-3 text-[11px] md:text-base font-medium flex items-center justify-between gap-1 md:gap-2"
+                          onClick={() => { setActiveTab(folder); setLastFolder(folder); setLocalStorageItem('lastFolder', folder); }} 
+                          className="flex-1 text-right px-3 py-2 md:px-4 md:py-3 text-sm md:text-base font-medium flex items-center justify-between gap-2"
                         >
                           <span>{folder}</span>
                           <span className={`text-[10px] md:text-xs px-1.5 md:px-2 py-0.5 rounded-full font-bold shrink-0 ${activeTab === folder ?
@@ -2854,6 +2954,8 @@ setShowShareModal(true); }}
                   onToggleSelect={() => toggleSelection(item.id)}
                   activeMenuId={activeMenuId}
                   setActiveMenuId={setActiveMenuId}
+                  allFolders={allFolders}
+                  onCopyToFolder={(targetFolder) => handleCopyItemToFolder(item.id, targetFolder)}
                  />
               ))}
             </motion.div>
@@ -3300,8 +3402,10 @@ const HistoryCard: React.FC<{
   isSelected?: boolean,
   onToggleSelect?: () => void,
   activeMenuId: string | null,
-  setActiveMenuId: (id: string | null) => void
-}> = ({ item, onDelete, onRestore, onToggle, onRetry, onContinue, onRestart, onReprocessText, onEdit, onEditTitle, onUpdateSpeakerNames, onUpdateCustomPrompt, onUpdateLessonSpeaker, onUpdateLessonTopic, onUpdateTranscriptionType, onFileUpload, onAbort, onShare, formatTime, draggable, onDragStart, onDragOver, onDragEnd, isDragging, isSelected, onToggleSelect, activeMenuId, setActiveMenuId }) => {
+  setActiveMenuId: (id: string | null) => void,
+  allFolders?: string[],
+  onCopyToFolder?: (targetFolder: string) => void
+}> = ({ item, onDelete, onRestore, onToggle, onRetry, onContinue, onRestart, onReprocessText, onEdit, onEditTitle, onUpdateSpeakerNames, onUpdateCustomPrompt, onUpdateLessonSpeaker, onUpdateLessonTopic, onUpdateTranscriptionType, onFileUpload, onAbort, onShare, formatTime, draggable, onDragStart, onDragOver, onDragEnd, isDragging, isSelected, onToggleSelect, activeMenuId, setActiveMenuId, allFolders = [], onCopyToFolder }) => {
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [isSplitView, setIsSplitView] = useState(false);
   const [copiedOriginal, setCopiedOriginal] = useState(false);
@@ -3483,6 +3587,20 @@ py-1 z-20" dir="rtl">
                         <Share2 size={14} /> שתף / ייצא
                       </button>
                      )}
+                    {onCopyToFolder && allFolders.filter(f => f !== item.folder).length > 0 && (
+                      <div className="border-t border-slate-100 mt-1 pt-1">
+                        <p className="px-4 py-1 text-[10px] text-slate-400 font-medium">העתק לתיקייה:</p>
+                        {allFolders.filter(f => f !== item.folder).map(f => (
+                          <button
+                            key={f}
+                            onClick={(e) => { e.stopPropagation(); setActiveMenuId(null); onCopyToFolder(f); }}
+                            className="w-full text-right px-4 py-1.5 text-sm text-slate-600 hover:bg-slate-50 flex items-center gap-2 transition-colors"
+                          >
+                            <Copy size={12} /> {f}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                     {item.folder === 'פח אשפה' ?
 (
                       <button 
@@ -3557,25 +3675,42 @@ md:gap-1.5 px-1 md:px-1.5 mt-0.5">
           />
 
           {item.status === 'processing' && (
-            <div className="flex items-center gap-1 md:gap-1.5">
-              <div className="flex items-center gap-0.5 md:gap-1 text-blue-600 bg-blue-50 px-1 md:px-1.5 py-0.5 rounded md:rounded-md">
-                <Loader2 size={10} className="md:w-3 md:h-3 animate-spin" />
-                 <span className="text-[8px] md:text-[10px] font-medium">
-                  {item.statusMsg || 'מעבד...'}
-                  {item.totalChunks && item.processedChunks ? (
-                    ` (מקטע ${item.processedChunks.filter(Boolean).length} מתוך ${item.totalChunks})`
-                   ) : (
-                    item.originalWordCount && item.resultWordCount > 0 ? ` (${Math.min(100, Math.round((item.resultWordCount / item.originalWordCount) * 100))}%)` : ''
-                  )}
-                </span>
+            <div className="flex flex-col gap-1 w-full">
+              {(() => {
+                const seg = parseSegmentProgress(item.statusMsg);
+                const pct = seg ? Math.round((seg.current / seg.total) * 100) : null;
+                return seg ? (
+                  <div className="w-full" dir="rtl">
+                    <div className="flex justify-between items-center mb-0.5">
+                      <span className="text-[8px] md:text-[10px] text-blue-700 font-medium">
+                        מקטע {seg.current} מתוך {seg.total}
+                      </span>
+                      <span className="text-[8px] md:text-[10px] text-blue-500 font-bold">{pct}%</span>
+                    </div>
+                    <div className="w-full bg-blue-100 rounded-full h-1.5">
+                      <div
+                        className="bg-blue-500 h-1.5 rounded-full transition-all duration-500"
+                        style={{ width: `${pct}%` }}
+                      />
+                    </div>
+                  </div>
+                ) : null;
+              })()}
+              <div className="flex items-center gap-1 md:gap-1.5">
+                <div className="flex items-center gap-0.5 md:gap-1 text-blue-600 bg-blue-50 px-1 md:px-1.5 py-0.5 rounded md:rounded-md">
+                  <Loader2 size={10} className="md:w-3 md:h-3 animate-spin" />
+                  <span className="text-[8px] md:text-[10px] font-medium">
+                    {item.statusMsg || 'מעבד...'}
+                  </span>
+                </div>
+                <button
+                  onClick={(e) => { e.stopPropagation(); onAbort(); }}
+                  className="text-[8px] md:text-[10px] font-medium text-red-600 bg-red-50 hover:bg-red-100 px-1 md:px-1.5 py-0.5 rounded md:rounded-md transition-colors border border-red-100"
+                  title="עצור עיבוד"
+                >
+                  עצור עיבוד
+                </button>
               </div>
-              <button
-                 onClick={(e) => { e.stopPropagation(); onAbort(); }}
-                className="text-[8px] md:text-[10px] font-medium text-red-600 bg-red-50 hover:bg-red-100 px-1 md:px-1.5 py-0.5 rounded md:rounded-md transition-colors border border-red-100"
-                title="עצור עיבוד"
-              >
-                עצור עיבוד
-               </button>
             </div>
           )}
           {item.status === 'idle' && (
