@@ -730,6 +730,7 @@ export default function App() {
   const [deferredPrompt, setDeferredPrompt] = useState<any>(null);
   const [showInstallModal, setShowInstallModal] = useState(false);
   const [showBackupSection, setShowBackupSection] = useState(false);
+  const [showFolderDropdown, setShowFolderDropdown] = useState(false);
   const [selectedItems, setSelectedItems] = useState<Set<string>>(new Set());
   const [approxWordCount, setApproxWordCount] = useState<string>("");
   const [activeTab, setActiveTab] = useState<string>('ראשי');
@@ -2113,6 +2114,23 @@ export default function App() {
     }));
   };
 
+  const handleCopySelected = (targetFolder: string) => {
+    const newItems: TranscriptionItem[] = Array.from(selectedItems as Set<string>)
+      .map(id => historyRef.current.find(i => i.id === id))
+      .filter((i): i is TranscriptionItem => !!i)
+      .map(source => ({
+        ...source,
+        id: `${Date.now()}${Math.random().toString(36).slice(2, 7)}`,
+        folder: targetFolder,
+        date: Date.now(),
+        updatedAt: Date.now(),
+        title: `${source.title} (עותק)`,
+      }));
+    setHistory(prev => [...newItems, ...prev]);
+    setSelectedItems(new Set());
+    toast.success(`${newItems.length} פריטים הועתקו לתיקייה "${targetFolder}"`);
+  };
+
   const handleMoveSelected = async (folder: string) => {
     if (user) {
       const batch = writeBatch(db);
@@ -2581,9 +2599,49 @@ setIsWizardOpen(true); }}
           <div className={`flex-1 min-w-0 w-full lg:pr-4 ${mainTab === 'new' ?
 'hidden lg:block' : ''}`}>
             <div className="flex flex-col md:flex-row gap-2 md:gap-6" dir="rtl">
+            {/* Mobile: folder dropdown button */}
+            <div className="md:hidden relative mb-1" dir="rtl">
+              <button
+                onClick={() => setShowFolderDropdown(v => !v)}
+                className="w-full flex items-center justify-between px-3 py-2.5 bg-white border border-slate-300 rounded-xl shadow-sm text-sm font-medium text-slate-700"
+              >
+                <span className="flex items-center gap-2">
+                  {showFolderDropdown ? <ChevronUp size={16}/> : <ChevronDown size={16}/>}
+                  {activeTab === 'all' ? 'הכל' : activeTab === 'processing' ? 'פעילים' : activeTab}
+                </span>
+                <span className="bg-blue-100 text-blue-800 text-xs font-bold px-2 py-0.5 rounded-full">
+                  {activeTab === 'all' ? history.filter(i => i.folder !== 'פח אשפה').length
+                   : activeTab === 'processing' ? history.filter(i => i.status === 'processing').length
+                   : history.filter(i => (i.folder || 'ראשי') === activeTab).length}
+                </span>
+              </button>
+              {showFolderDropdown && (
+                <>
+                  <div className="fixed inset-0 z-20" onClick={() => setShowFolderDropdown(false)} />
+                  <div className="absolute top-full right-0 left-0 mt-1 bg-white border border-slate-200 rounded-xl shadow-xl z-30 py-1 max-h-72 overflow-y-auto">
+                    {[
+                      { key: 'all', label: 'הכל', count: history.filter(i => i.folder !== 'פח אשפה').length },
+                      { key: 'ראשי', label: 'ראשי', count: history.filter(i => (i.folder || 'ראשי') === 'ראשי').length },
+                      { key: 'processing', label: 'פעילים', count: history.filter(i => i.status === 'processing').length },
+                      ...allFolders.map(f => ({ key: f, label: f, count: history.filter(i => (i.folder || 'ראשי') === f).length }))
+                    ].map(({ key, label, count }) => (
+                      <button key={key}
+                        onClick={() => { setActiveTab(key); if (key !== 'all' && key !== 'processing') { setLastFolder(key); setLocalStorageItem('lastFolder', key); } setShowFolderDropdown(false); }}
+                        className={`w-full flex items-center justify-between px-4 py-2.5 text-sm text-right transition-colors ${activeTab === key ? 'bg-blue-50 text-blue-800 font-bold' : 'text-slate-700 hover:bg-slate-50'}`}
+                      >
+                        <span>{activeTab === key ? '✓' : ''}</span>
+                        <span>{label}</span>
+                        <span className="text-xs text-slate-400">{count}</span>
+                      </button>
+                    ))}
+                  </div>
+                </>
+              )}
+            </div>
+
             {/* Sidebar Tabs */}
             <div className="w-full md:w-48 shrink-0 flex flex-col gap-2 md:gap-3 pb-2 md:pb-0 md:pl-4">
-              <div className="flex flex-col gap-1 md:gap-3 w-full">
+              <div className="hidden md:flex flex-col gap-1 md:gap-3 w-full">
                 {lastFolder && lastFolder !== activeTab && (
                   <button
                     onClick={() => { setActiveTab(lastFolder); }}
@@ -2785,9 +2843,9 @@ justify-between px-1 md:px-2 flex-wrap gap-1 md:gap-2 border-b border-slate-200 
                   onClick={toggleExpandAll}
                   className="text-[9px] md:text-xs font-medium flex items-center gap-0.5 md:gap-1 px-1.5 py-0.5 rounded bg-sky-50 text-slate-700 hover:bg-slate-100 transition-colors"
                  >
-                  {filteredHistory.length > 0 && filteredHistory.every(item => item.isExpanded) ?
+                  {filteredHistory.length > 0 && filteredHistory.some(item => item.isExpanded) ?
 <ChevronUp size={10} className="md:w-3 md:h-3" /> : <ChevronDown size={10} className="md:w-3 md:h-3" />}
-                  {filteredHistory.length > 0 && filteredHistory.every(item => item.isExpanded) ?
+                  {filteredHistory.length > 0 && filteredHistory.some(item => item.isExpanded) ?
 'צמצם הכל' : 'הרחב הכל'}
                 </button>
                 {selectedItems.size > 0 && activeTab !== 'פח אשפה' && (
@@ -3347,6 +3405,46 @@ setWizardStep(1); }}
         onClose={() => setShowShareModal(false)} 
          items={itemsToShare} 
       />
+
+      {/* Floating Action Bar — appears when items are selected */}
+      {selectedItems.size > 0 && activeTab !== 'פח אשפה' && (
+        <div className="fixed bottom-14 left-0 right-0 z-40 flex justify-center px-3 pointer-events-none" dir="rtl">
+          <div className="pointer-events-auto bg-slate-800 text-white rounded-2xl shadow-2xl px-3 py-2 flex items-center gap-2 flex-wrap justify-center max-w-sm w-full border border-slate-700">
+            <span className="text-xs font-bold text-slate-300">☑️ {selectedItems.size} נבחרו</span>
+            <div className="w-px h-4 bg-slate-600" />
+            <div className="relative group">
+              <button
+                className="flex items-center gap-1 text-xs font-medium bg-blue-600 hover:bg-blue-500 px-2.5 py-1.5 rounded-lg transition-colors"
+                onClick={() => {}}
+              >
+                <Copy size={12} /> העתק ל...
+              </button>
+              <div className="absolute bottom-full mb-1 right-0 bg-white text-slate-800 rounded-xl shadow-xl border border-slate-200 py-1 min-w-[140px] hidden group-focus-within:block group-hover:block z-50" dir="rtl">
+                {['ראשי', ...allFolders].filter(f => f !== activeTab).map(f => (
+                  <button key={f}
+                    onClick={() => handleCopySelected(f)}
+                    className="w-full text-right px-3 py-2 text-sm hover:bg-slate-50 flex items-center gap-2"
+                  >
+                    <Copy size={11} className="text-slate-400" /> {f}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <button
+              onClick={() => { setItemsToShare(history.filter(i => selectedItems.has(i.id))); setShowShareModal(true); }}
+              className="flex items-center gap-1 text-xs font-medium bg-slate-600 hover:bg-slate-500 px-2.5 py-1.5 rounded-lg transition-colors"
+            >
+              <Share2 size={12} /> שתף
+            </button>
+            <button
+              onClick={() => setSelectedItems(new Set())}
+              className="flex items-center gap-1 text-xs text-slate-400 hover:text-white px-2 py-1.5 rounded-lg transition-colors"
+            >
+              <X size={12} /> בטל
+            </button>
+          </div>
+        </div>
+      )}
       <DebugLogModal
         isOpen={showDebugModal}
         onClose={() => setShowDebugModal(false)}
@@ -3412,6 +3510,22 @@ const HistoryCard: React.FC<{
   const [copiedResult, setCopiedResult] = useState(false);
   const [highlightText, setHighlightText] = useState("");
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const rawTextRef = useRef<HTMLDivElement>(null);
+
+  const handleResultMouseUp = () => {
+    const selection = window.getSelection();
+    const selected = selection?.toString().trim() || "";
+    if (selected.length >= 2) {
+      setHighlightText(selected);
+      if (!isSplitView) setIsSplitView(true);
+      setTimeout(() => {
+        const mark = rawTextRef.current?.querySelector('mark');
+        if (mark) mark.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 100);
+    } else if (selected.length === 0) {
+      setHighlightText("");
+    }
+  };
   const [mediaUrl, setMediaUrl] = useState<string | null>(null);
   const handleCopy = async (text: string, type: 'original' | 'result') => {
     try {
@@ -3527,7 +3641,7 @@ const HistoryCard: React.FC<{
 
   return (
     <div 
-      className={`history-card bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden transition-all ${isDragging ? 'opacity-50 scale-[0.98] shadow-md border-blue-300' : ''}`}
+      className={`history-card bg-white rounded-2xl shadow-sm border border-slate-200 transition-all ${isDragging ? 'opacity-50 scale-[0.98] shadow-md border-blue-300' : ''}`}
       draggable={draggable}
       onDragStart={onDragStart}
       onDragOver={onDragOver}
@@ -3535,7 +3649,7 @@ const HistoryCard: React.FC<{
     >
       {/* Card Header (Always visible) */}
       <div 
-        className={`p-1.5 md:p-2 flex flex-col md:flex-row items-center justify-between gap-1.5 md:gap-3 cursor-pointer hover:bg-slate-50 transition-colors ${item.isExpanded 
+        className={`p-1 md:p-2 flex flex-row items-center justify-between gap-1 md:gap-3 cursor-pointer hover:bg-slate-50 transition-colors ${item.isExpanded 
 ? 'border-b border-slate-100' : ''}`}
         onClick={onToggle}
         dir="rtl"
@@ -3651,8 +3765,7 @@ text-slate-400 hover:text-slate-700 hover:bg-sky-50 rounded-md md:rounded-lg tra
               className="text-[10px] md:text-sm font-bold text-slate-800 bg-transparent border border-transparent hover:border-slate-200 focus:border-blue-500 focus:bg-white focus:ring-2 focus:ring-blue-200 rounded px-1 md:px-1.5 py-0.5 outline-none text-right truncate w-full max-w-[100px] sm:max-w-[150px] md:max-w-[250px] transition-all"
               title="לחץ לעריכת כותרת"
             />
-            <div className="flex items-center gap-0.5 
-md:gap-1.5 px-1 md:px-1.5 mt-0.5">
+            <div className="hidden md:flex items-center gap-0.5 md:gap-1.5 px-1 md:px-1.5 mt-0.5">
               {getInputTypeBadge()}
               {getTranscriptionTypeBadge()}
               <span className="text-[7px] md:text-[10px] text-slate-500">{new Date(item.date).toLocaleString('he-IL')}</span>
@@ -3660,7 +3773,7 @@ md:gap-1.5 px-1 md:px-1.5 mt-0.5">
           </div>
         </div>
 
-        <div className="flex items-center gap-1 md:gap-2 flex-wrap justify-end w-full md:w-auto mt-1 md:mt-0" dir="rtl">
+        <div className="flex items-center gap-0.5 md:gap-2 flex-wrap justify-end shrink-0" dir="rtl">
            {/* Hidden file input for re-uploading */}
           <input 
             type="file" 
@@ -3727,7 +3840,7 @@ md:gap-1.5 px-1 md:px-1.5 mt-0.5">
 shadow-sm"
                     title="העלה קובץ מחדש"
                   >
-                    <Upload size={10} className="md:w-3 md:h-3" /> העלה קובץ
+                    <Upload size={10} className="md:w-3 md:h-3" /><span class="hidden md:inline"> העלה קובץ</span>
                   </button>
                    {item.originalText && (
                     <button 
@@ -3763,7 +3876,7 @@ font-medium">שגיאה</span>
                      className="text-[8px] md:text-[10px] font-medium text-white bg-blue-500 hover:bg-blue-600 px-1 md:px-1.5 py-0.5 rounded md:rounded-md transition-colors flex items-center gap-0.5 md:gap-1 shadow-sm"
                     title="העלה קובץ מחדש"
                   >
-                    <Upload size={10} className="md:w-3 md:h-3" /> העלה קובץ
+                    <Upload size={10} className="md:w-3 md:h-3" /><span class="hidden md:inline"> העלה קובץ</span>
                    </button>
                   {item.originalText && (
                     <button 
@@ -3829,7 +3942,7 @@ onRestart(); }}
                   className="text-[8px] md:text-[10px] font-medium text-white bg-blue-500 hover:bg-blue-600 px-1 md:px-1.5 py-0.5 rounded md:rounded-md transition-colors flex items-center gap-0.5 md:gap-1 shadow-sm"
                    title="העלה קובץ מחדש"
                 >
-                  <Upload size={10} className="md:w-3 md:h-3" /> העלה קובץ
+                  <Upload size={10} className="md:w-3 md:h-3" /><span class="hidden md:inline"> העלה קובץ</span>
                 </button>
                 {item.originalText && (
                    <button 
@@ -3956,44 +4069,44 @@ item.elapsedTime > 0) && (
 
           {/* Transcription Type & Speaker Names Input (Only show if not processing) */}
             {item.status !== 'processing' && (
-            <div className="bg-white p-2 md:p-4 rounded-lg md:rounded-xl border border-slate-200 shadow-sm space-y-3 md:space-y-4" dir="rtl">
+            <div className="bg-white p-1 md:p-4 rounded-lg md:rounded-xl border border-slate-200 shadow-sm space-y-1 md:space-y-4" dir="rtl">
               <div>
-                <label className="block text-[10px] md:text-sm font-medium text-slate-700 mb-1 md:mb-2">סוג תמלול (לעיבוד חוזר או התחלה)</label>
-                <div className="flex flex-wrap gap-2">
+                <label className="block text-[9px] md:text-sm font-medium text-slate-400 mb-0.5 md:mb-2">סוג תמלול</label>
+                <div className="flex overflow-x-auto md:flex-wrap gap-1 md:gap-2 pb-0.5 md:pb-0 hide-scrollbar">
                     <button
                     onClick={() => onUpdateTranscriptionType('lesson')}
-                    className={`px-3 py-1.5 rounded-lg text-xs md:text-sm font-medium transition-colors flex items-center gap-1.5 ${(!item.transcriptionType ||
+                    className={`px-2 py-0.5 md:px-3 md:py-1.5 rounded-md md:rounded-lg text-[10px] md:text-sm font-medium transition-colors flex items-center gap-1 shrink-0 ${(!item.transcriptionType ||
 item.transcriptionType === 'lesson') ? 'bg-blue-100 text-blue-800 border border-blue-200' : 'bg-slate-50 text-slate-600 border border-slate-200 hover:bg-sky-50'}`}
                   >
-                    <BookOpen size={14} /> שיעור תורני
+                    <BookOpen size={11} className="md:w-[14px] md:h-[14px]" /> שיעור תורני
                   </button>
                   <button
                      onClick={() => onUpdateTranscriptionType('conversation')}
-                    className={`px-3 py-1.5 rounded-lg text-xs md:text-sm font-medium transition-colors flex items-center gap-1.5 ${item.transcriptionType === 'conversation' ?
+                    className={`px-2 py-0.5 md:px-3 md:py-1.5 rounded-md md:rounded-lg text-[10px] md:text-sm font-medium transition-colors flex items-center gap-1 shrink-0 ${item.transcriptionType === 'conversation' ?
 'bg-blue-100 text-blue-800 border border-blue-200' : 'bg-slate-50 text-slate-600 border border-slate-200 hover:bg-sky-50'}`}
                   >
-                    <Users size={14} /> שיחה / ראיון
+                    <Users size={11} className="md:w-[14px] md:h-[14px]" /> שיחה / ראיון
                   </button>
                   <button
                      onClick={() => onUpdateTranscriptionType('song')}
-                    className={`px-3 py-1.5 rounded-lg text-xs md:text-sm font-medium transition-colors flex items-center gap-1.5 ${item.transcriptionType === 'song' ?
+                    className={`px-2 py-0.5 md:px-3 md:py-1.5 rounded-md md:rounded-lg text-[10px] md:text-sm font-medium transition-colors flex items-center gap-1 shrink-0 ${item.transcriptionType === 'song' ?
 'bg-blue-100 text-blue-800 border border-blue-200' : 'bg-slate-50 text-slate-600 border border-slate-200 hover:bg-sky-50'}`}
                   >
-                    <Music size={14} /> שיר / מוזיקה
+                    <Music size={11} className="md:w-[14px] md:h-[14px]" /> שיר / מוזיקה
                   </button>
                   <button
                      onClick={() => onUpdateTranscriptionType('story')}
-                    className={`px-3 py-1.5 rounded-lg text-xs md:text-sm font-medium transition-colors flex items-center gap-1.5 ${item.transcriptionType === 'story' ?
+                    className={`px-2 py-0.5 md:px-3 md:py-1.5 rounded-md md:rounded-lg text-[10px] md:text-sm font-medium transition-colors flex items-center gap-1 shrink-0 ${item.transcriptionType === 'story' ?
 'bg-blue-100 text-blue-800 border border-blue-200' : 'bg-slate-50 text-slate-600 border border-slate-200 hover:bg-sky-50'}`}
                   >
-                    <Sparkles size={14} /> סיפור ילדים
+                    <Sparkles size={11} className="md:w-[14px] md:h-[14px]" /> סיפור ילדים
                   </button>
                   <button
                      onClick={() => onUpdateTranscriptionType('custom')}
-                    className={`px-3 py-1.5 rounded-lg text-xs md:text-sm font-medium transition-colors flex items-center gap-1.5 ${item.transcriptionType === 'custom' ?
+                    className={`px-2 py-0.5 md:px-3 md:py-1.5 rounded-md md:rounded-lg text-[10px] md:text-sm font-medium transition-colors flex items-center gap-1 shrink-0 ${item.transcriptionType === 'custom' ?
 'bg-blue-100 text-blue-800 border border-blue-200' : 'bg-slate-50 text-slate-600 border border-slate-200 hover:bg-sky-50'}`}
                   >
-                    <Settings size={14} /> מותאם אישית
+                    <Settings size={11} className="md:w-[14px] md:h-[14px]" /> מותאם אישית
                   </button>
                 </div>
               </div>
@@ -4045,27 +4158,25 @@ item.transcriptionType === 'lesson') ? 'bg-blue-100 text-blue-800 border border-
               )}
 
               {item.transcriptionType === 'lesson' && (
-                 <div className="grid grid-cols-2 gap-3">
-                  <div className="space-y-1.5">
-                    <label className="text-sm font-medium text-slate-700">שם מוסר השיעור (יופיע בכותרת)</label>
-                    <input 
-                      type="text" 
+                 <div className="grid grid-cols-2 gap-1.5 md:gap-3">
+                  <div className="space-y-0.5 md:space-y-1.5">
+                    <label className="text-[9px] md:text-sm font-medium text-slate-500">שם מוסר השיעור</label>
+                    <input
+                      type="text"
                       value={item.lessonSpeaker || ''}
                       onChange={(e) => onUpdateLessonSpeaker(e.target.value)}
                       placeholder="לדוגמה: הרב יצחק יוסף"
-                      className="w-full p-2.5 rounded-lg border 
-border-slate-200 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none text-sm"
+                      className="w-full p-1.5 md:p-2.5 rounded-md md:rounded-lg border border-slate-200 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none text-xs md:text-sm"
                     />
                   </div>
-                  <div className="space-y-1.5">
-                    <label className="text-sm font-medium text-slate-700">נושא השיעור (יופיע בכותרת)</label>
-                     <input 
-                      type="text" 
-                      value={item.lessonTopic ||
-''}
+                  <div className="space-y-0.5 md:space-y-1.5">
+                    <label className="text-[9px] md:text-sm font-medium text-slate-500">נושא השיעור</label>
+                    <input
+                      type="text"
+                      value={item.lessonTopic || ''}
                       onChange={(e) => onUpdateLessonTopic(e.target.value)}
                       placeholder="לדוגמה: הלכות שבת"
-                      className="w-full p-2.5 rounded-lg border border-slate-200 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none text-sm"
+                      className="w-full p-1.5 md:p-2.5 rounded-md md:rounded-lg border border-slate-200 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none text-xs md:text-sm"
                     />
                    </div>
                 </div>
@@ -4161,9 +4272,9 @@ className="md:w-[18px] md:h-[18px] text-blue-500" /> : <Video size={14} classNam
                    </button>
                   )}
                 </div>
-                <div 
-                  className="w-full min-h-[200px] md:min-h-[300px] max-h-[400px] md:max-h-[600px] overflow-y-auto p-4 md:p-8 rounded-2xl border border-slate-200 bg-slate-50 text-slate-600 whitespace-pre-wrap 
-leading-loose text-sm md:text-lg max-w-4xl mx-auto font-assistant"
+                <div
+                  ref={rawTextRef}
+                  className="w-full min-h-[200px] md:min-h-[300px] max-h-[400px] md:max-h-[600px] overflow-y-auto p-4 md:p-8 rounded-2xl border border-slate-200 bg-slate-50 text-slate-600 whitespace-pre-wrap leading-loose text-sm md:text-lg max-w-4xl mx-auto font-assistant"
                   dir="rtl"
                 >
                   {originalText ?
@@ -4211,15 +4322,17 @@ renderHighlightedText(originalText, highlightText) : "טוען טקסט מקור
                   onChange={(e) => onEdit(e.target.value)}
                   onSelect={handleTextareaSelect}
                   onClick={handleTextareaSelect}
-                   onKeyUp={handleTextareaSelect}
+                  onKeyUp={handleTextareaSelect}
+                  onMouseUp={handleResultMouseUp}
                   className="w-full min-h-[200px] md:min-h-[300px] max-h-[400px] md:max-h-[600px] p-4 md:p-8 rounded-2xl border border-slate-200 bg-white text-slate-800 whitespace-pre-wrap leading-loose resize-y focus:ring-2 focus:ring-blue-500 focus:border-blue-500 transition-all outline-none text-sm md:text-lg max-w-4xl mx-auto block font-assistant shadow-sm"
                   dir="rtl"
                   placeholder="ניתן לערוך את הטקסט כאן..."
                  />
               ) : (
                 <div 
-                  className="w-full min-h-[150px] md:min-h-[200px] max-h-[300px] md:max-h-[500px] overflow-y-auto p-4 md:p-8 rounded-2xl border border-slate-200 bg-white text-slate-800 whitespace-pre-wrap leading-loose text-sm md:text-lg max-w-4xl mx-auto font-assistant shadow-sm"
+                  className="w-full min-h-[80px] md:min-h-[200px] max-h-[300px] md:max-h-[500px] overflow-y-auto p-3 md:p-8 rounded-xl md:rounded-2xl border border-slate-200 bg-white text-slate-800 whitespace-pre-wrap leading-loose text-sm md:text-lg max-w-4xl mx-auto font-assistant shadow-sm resize-y"
                   dir="rtl"
+                  onMouseUp={handleResultMouseUp}
                  >
                   {item.resultText ?
 (
