@@ -24,6 +24,67 @@ const ensureBinaryPath = (binaryPath: string | null | undefined, label: string) 
   return binaryPath;
 };
 
+/** HTTP listen address: env HOST, or `--host` / `--host 0.0.0.0` (like Vite), default all interfaces. */
+const resolveListenHost = (): string => {
+  const fromEnv = process.env.HOST?.trim();
+  if (fromEnv) {
+    return fromEnv;
+  }
+
+  const argv = process.argv;
+  const idx = argv.indexOf("--host");
+  if (idx !== -1) {
+    const next = argv[idx + 1];
+    if (next && !next.startsWith("-")) {
+      return next;
+    }
+    return "0.0.0.0";
+  }
+
+  return "0.0.0.0";
+};
+
+/** Allow dev UI loaded from LAN (e.g. phone) to call the same Express API (CORS Origin check). */
+const isDevAllowedOrigin = (origin: string): boolean => {
+  if (!origin) {
+    return true;
+  }
+  if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) {
+    return true;
+  }
+  try {
+    const u = new URL(origin);
+    if (u.protocol !== "http:" && u.protocol !== "https:") {
+      return false;
+    }
+    const h = u.hostname;
+    if (h === "localhost" || h === "127.0.0.1") {
+      return true;
+    }
+    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+    if (!m) {
+      return false;
+    }
+    const oct = m.slice(1, 5).map((x) => Number.parseInt(x, 10));
+    if (oct.some((n) => n > 255)) {
+      return false;
+    }
+    const [a, b] = oct;
+    if (a === 10) {
+      return true;
+    }
+    if (a === 172 && b >= 16 && b <= 31) {
+      return true;
+    }
+    if (a === 192 && b === 168) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+};
+
 const SERVER_SEGMENT_DURATION_SEC = 3 * 60;
 const SERVER_SEGMENT_OVERLAP_SEC = 12;
 const SERVER_SEGMENT_STEP_SEC = SERVER_SEGMENT_DURATION_SEC - SERVER_SEGMENT_OVERLAP_SEC;
@@ -171,6 +232,7 @@ const runProcess = (command: string, args: string[], label: string) => {
 async function startServer() {
   const app = express();
   const PORT = 3000;
+  const LISTEN_HOST = resolveListenHost();
   const tempChunksRoot = path.resolve(os.tmpdir(), 'temp_chunks');
 
   mkdirSync(tempChunksRoot, { recursive: true });
@@ -187,7 +249,7 @@ async function startServer() {
       // only allowed from localhost (dev tools, testing).
       if (process.env.NODE_ENV === 'production') {
         callback(null, true);
-      } else if (!origin || /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
+      } else if (isDevAllowedOrigin(origin ?? "")) {
         callback(null, true);
       } else {
         callback(new Error('CORS: origin not allowed'));
@@ -416,8 +478,8 @@ async function startServer() {
     app.use(express.static("dist"));
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
-    console.log("[Server] Listening on port 3000");
+  app.listen(PORT, LISTEN_HOST, () => {
+    console.log(`[Server] Listening on ${LISTEN_HOST}:${PORT} (accessible on LAN when host is 0.0.0.0)`);
     console.log(`Server running on http://localhost:${PORT}`);
   });
 }

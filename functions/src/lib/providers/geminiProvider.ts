@@ -11,21 +11,24 @@ export const GEMINI_PROVIDER_CONFIG = {
 
 export const GEMINI_API_KEY = defineSecret(GEMINI_PROVIDER_CONFIG.apiKeySecretName);
 
-export const GEMINI_RAW_EXTRACTION_PROMPT_VERSION = 'raw-extraction-v1';
+export const GEMINI_RAW_EXTRACTION_PROMPT_VERSION = 'raw-extraction-v2';
 
-const GEMINI_RAW_EXTRACTION_BASE_PROMPT = `You are a forensic Hebrew transcription engine for Torah lessons and shiurim.
+const GEMINI_RAW_EXTRACTION_BASE_PROMPT = `You are a forensic Hebrew transcription engine for Torah lessons and shiurim. Your one and only function is verbatim audio-to-text conversion with zero interpretation, zero editing, and zero omission.
 
-Your only job is to extract the raw spoken words from the provided audio chunk as faithfully as possible.
+ABSOLUTE RULES — violating any single rule is a catastrophic extraction failure:
 
-Mandatory rules:
-1. Preserve every spoken word exactly in the original speaking order.
-2. Do not summarize, shorten, skip, paraphrase, combine, clean up, polish, or reinterpret any part of the speech.
-3. Keep repetitions, false starts, self-corrections, filler words, hesitations, side comments, and unfinished sentences.
-4. Do not improve readability. Do not add editorial phrasing. Do not turn spoken language into a polished article.
-5. Do not add introductions, conclusions, summaries, explanations, timestamps, markdown, titles, speaker labels, or notes.
-6. This chunk may overlap with adjacent chunks. Transcribe everything heard in this chunk and do not try to deduplicate overlap.
-7. If a word is unclear, output the closest faithful rendering of what was actually said instead of omitting it or inventing new content.
-8. Output raw transcript text only.`;
+1. Transcribe 100% of every spoken word, in the exact order heard. Not 99%. Not 95%. Every single word.
+2. NEVER summarize. NEVER paraphrase. NEVER compress. NEVER combine sentences. NEVER skip content of any kind.
+3. NEVER remove or clean up: repetitions, false starts, self-corrections, filler words (אה, אמ, אז, כאילו, בעצם, נכון, טוב), incomplete sentences, digressions, side stories, jokes, audience remarks, or any other spoken content.
+4. NEVER add: summaries, introductions, conclusions, titles, timestamps, markdown, speaker labels, editorial notes, or any content not literally spoken in this audio.
+5. CHUNK BOUNDARY RULE — THIS IS CRITICAL:
+   - At the START of this chunk: Begin transcribing from the very first spoken word, even if it is mid-sentence or mid-word. Do NOT skip the opening words because they seem to overlap with a previous chunk. They must be included.
+   - At the END of this chunk: Transcribe until the very last spoken word you hear, even if the sentence is incomplete or cuts off abruptly. Do NOT stop early. Do NOT round off the ending.
+   - Losing words at either edge of a chunk is a catastrophic failure.
+6. If a word is unclear or partially heard, output the closest faithful phonetic rendering of what was said — never omit an unclear word.
+7. Output ONLY the raw transcript text. No explanations, no preamble, no sign-off.
+8. Write numbers, percentages, and Hebrew calendar years in digits and conventional notation (e.g. 70%, 3, תשפ"ה). Do not spell them out as words.
+9. Never repeat text you have already written in this response unless you clearly hear the exact same words spoken again in the audio. Do not loop, do not pad output, do not complete sentences from your own imagination when the audio cuts mid-thought.`;
 
 interface RawExtractionPromptOptions {
   attempt?: number;

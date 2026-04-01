@@ -1,5 +1,22 @@
 const warnedOperations = new Set<string>();
 
+/** מקסימום פריטים (אחרי slim) ב-localStorage — LRU לפי סדר המערך (חדשים ראשון, כמו history ב-App). */
+const LOCAL_JSON_ARRAY_MAX_ITEMS_DEFAULT = 20;
+/** ב-QuotaExceededError: הסרת עוד כמה פריטים ישנים (סוף המערך) לפני ניסיון חוזר */
+const LOCAL_JSON_ARRAY_QUOTA_TRIM_STEP = 5;
+
+function isQuotaExceededError(error: unknown): boolean {
+  if (error instanceof DOMException && error.name === 'QuotaExceededError') {
+    return true;
+  }
+  if (typeof error === 'object' && error !== null) {
+    const o = error as { name?: string; code?: number };
+    if (o.name === 'QuotaExceededError') return true;
+    if (o.code === 22) return true;
+  }
+  return false;
+}
+
 function warnStorageFailure(operation: string, error: unknown) {
   if (warnedOperations.has(operation)) {
     return;
@@ -53,30 +70,37 @@ export function parseLocalStorageJSON<T>(key: string, fallback: T): T {
 }
 
 /**
- * Saves a JSON array to localStorage using a slim transformer that strips
- * heavy fields before serializing. On QuotaExceededError, drops the oldest
- * half of items and retries until something fits or the array is exhausted.
+ * שומר מערך JSON ל-localStorage אחרי slim.
+ * LRU: מניח ש־items מסודר חדש→ישן (כמו history); נשמרים רק maxItems הראשונים.
+ * ב-QuotaExceededError: חותך עוד QUOTA_TRIM_STEP פריטים מהסוף (הישנים ביותר) ומנסה שוב עד הצלחה או מערך ריק.
  */
 export function setLocalStorageJSONArray<T>(
   key: string,
   items: T[],
   slim: (item: T) => unknown,
-  maxItems = 100
+  maxItems = LOCAL_JSON_ARRAY_MAX_ITEMS_DEFAULT
 ): boolean {
-  let toSave = items.slice(-maxItems).map(slim);
+  let toSave = items.slice(0, maxItems).map(slim);
 
-  while (toSave.length > 0) {
+  for (;;) {
     try {
       window.localStorage.setItem(key, JSON.stringify(toSave));
       return true;
-    } catch {
-      if (toSave.length === 1) {
-        warnStorageFailure(`write:${key}`, 'QuotaExceeded even for single slim item');
+    } catch (error) {
+      if (!isQuotaExceededError(error)) {
+        warnStorageFailure(`write:${key}`, error);
         return false;
       }
-      toSave = toSave.slice(Math.floor(toSave.length / 2));
+      if (toSave.length === 0) {
+        warnStorageFailure(`write:${key}`, error);
+        return false;
+      }
+      if (toSave.length === 1) {
+        toSave = [];
+        continue;
+      }
+      const nextLen = Math.max(0, toSave.length - LOCAL_JSON_ARRAY_QUOTA_TRIM_STEP);
+      toSave = toSave.slice(0, nextLen);
     }
   }
-
-  return false;
 }

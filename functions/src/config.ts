@@ -26,6 +26,6 @@ export const BACKEND_DEFAULTS = {
   chunkOverlapSec: 5,
   chunkFormat: 'mp3',
   processingVersion: 'phase5-raw-extraction-v1',
-  geminiDefaultModel: 'gemini-1.5-flash',
-  geminiFallbackModels: ['gemini-3.1-flash-lite-preview', 'gemini-flash-latest'],
+  geminiDefaultModel: 'gemini-2.5-pro',
+  geminiFallbackModels: ['gemini-2.5-flash', 'gemini-2.5-flash-lite'],
 } as const;

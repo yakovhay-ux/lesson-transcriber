@@ -55,6 +55,7 @@ export const STITCHING_WARNING_CODES = [
   'overlap_removed',
   'chunk_sequence_gap_detected',
   'missing_completed_chunk',
+  'global_dedup_applied',
 ] as const;
 
 export type JobStatus = (typeof JOB_STATUSES)[number];

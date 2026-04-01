@@ -21,9 +21,34 @@ import type {
 const adminApp = getApps().length > 0 ? getApp() : initializeApp();
 const storage = getStorage(adminApp);
 
-const MIN_OVERLAP_MATCH_WORDS = 8;
-const MAX_OVERLAP_SEARCH_WORDS = 180;
-const FUZZY_MATCH_THRESHOLD = 0.8;
+// ─── Inter-chunk seam parameters ──────────────────────────────────────────────
+// MIN: minimum run length to count as a valid overlap (was 8 — too strict,
+//      missed short overlaps at chunk edges).
+const MIN_OVERLAP_MATCH_WORDS = 5;
+// MAX: how far back from the end of previousText to search for the anchor
+//      (was 180 — the model sometimes re-transcribes far more than the audio
+//      overlap zone, so we need a much larger window).
+const MAX_OVERLAP_SEARCH_WORDS = 500;
+// THRESHOLD: fraction of words that must match for a window to qualify as overlap
+//            (was 0.7 — too strict for Hebrew ASR which regularly produces
+//            phonetic variants and mis-splits of the same word).
+const FUZZY_MATCH_THRESHOLD = 0.55;
+// SLIDING: how many words from the START of nextText to skip when looking for
+//          where the overlap actually begins (was 50 — models often prepend
+//          filler or re-state the previous sentence before the real overlap).
+const SLIDING_NEXT_PREFIX_MAX_WORDS = 150;
+
+// ─── Post-merge global deduplication parameters ───────────────────────────────
+// After all chunks are merged, a second pass finds duplicate passages that the
+// per-seam detector missed (e.g. model looped within one chunk, or the seam
+// detector failed to match across a large fuzz gap).
+// ANCHOR: number of consecutive matching words required to confirm a duplicate.
+const DEDUP_ANCHOR_WORDS = 7;
+// MAX_DISTANCE: how far ahead of the anchor to look for its repeat.
+const DEDUP_MAX_DISTANCE_WORDS = 800;
+// THRESHOLD: fraction of anchor words that must agree (allows 1-2 ASR errors).
+const DEDUP_MATCH_THRESHOLD = 0.75;
+
 const RAW_ARTIFACT_ID_PREFIX = 'raw';
 
 const normalizeWhitespace = (text: string) => text.replace(/\s+/gu, ' ').trim();
@@ -40,37 +65,74 @@ const buildPreviewText = (text: string, maxChars: number = 500) => {
   return normalized.length <= maxChars ? normalized : `${normalized.slice(0, maxChars)}...`;
 };
 
-// Strips punctuation and lowercases a word for fuzzy comparison.
-// Hebrew prefixes (ו/ה/ב/כ/ל/מ/ש) are intentionally preserved to avoid
-// corrupting valid words — the 80% threshold handles minor prefix variations.
+// Normalises a word for fuzzy overlap comparison.
+// • Strips Hebrew niqqud/cantillation (U+05B0–U+05C7) — rare in modern ASR
+//   output but present in some models.
+// • Strips punctuation and ASCII case-folds.
+// Hebrew grammatical prefixes (ו/ה/ב/כ/ל/מ/ש) are kept: stripping them
+// risks false-positive merges between words that happen to share a root.
+// The lower FUZZY_MATCH_THRESHOLD (0.55) absorbs prefix-mismatch noise.
 const normalizeWordForFuzzy = (word: string): string =>
-  word.replace(/[.,;:!?"״"''()\[\]{}*–—\-«»]/gu, '').toLowerCase();
+  word
+    .replace(/[\u05B0-\u05C7]/gu, '')
+    .replace(/[.,;:!?"״"''()\[\]{}*–—\-«»]/gu, '')
+    .toLowerCase();
 
-// Finds the largest sliding window [MAX_OVERLAP_SEARCH_WORDS → MIN_OVERLAP_MATCH_WORDS]
-// where ≥80% of words in the tail of previousText fuzzy-match the head of nextText.
-// Returns the word count to remove from nextText, or 0 if no confident overlap found.
+/**
+ * Aligns the tail of previousText to a run inside the first ~50 words of nextText (sliding window).
+ * ASR often prepends filler ("אז", "ובכן") so overlap is not flush at word 0 of the next chunk.
+ * Returns total leading words to drop from nextText: startOffset + matchedLength, or 0 if none.
+ * Chooses the longest qualifying overlap; ties favor a smaller startOffset (less risk to real speech).
+ */
 const findFuzzyOverlapWordCount = (previousText: string, nextText: string): number => {
   const previousWords = toWords(previousText);
   const nextWords = toWords(nextText);
-  const maxComparableWords = Math.min(MAX_OVERLAP_SEARCH_WORDS, previousWords.length, nextWords.length);
 
-  for (let wordCount = maxComparableWords; wordCount >= MIN_OVERLAP_MATCH_WORDS; wordCount -= 1) {
-    let matchCount = 0;
+  if (previousWords.length < MIN_OVERLAP_MATCH_WORDS || nextWords.length < MIN_OVERLAP_MATCH_WORDS) {
+    return 0;
+  }
 
-    for (let index = 0; index < wordCount; index += 1) {
-      const prevWord = normalizeWordForFuzzy(previousWords[previousWords.length - wordCount + index]);
-      const nextWord = normalizeWordForFuzzy(nextWords[index]);
-      if (prevWord.length > 0 && prevWord === nextWord) {
-        matchCount += 1;
+  const maxStartOffset = Math.min(
+    SLIDING_NEXT_PREFIX_MAX_WORDS,
+    nextWords.length - MIN_OVERLAP_MATCH_WORDS
+  );
+
+  let bestWordCount = 0;
+  let bestStartOffset = 0;
+
+  for (let startOffset = 0; startOffset <= maxStartOffset; startOffset += 1) {
+    const nextAvailable = nextWords.length - startOffset;
+    const maxComparableWords = Math.min(MAX_OVERLAP_SEARCH_WORDS, previousWords.length, nextAvailable);
+
+    for (let wordCount = maxComparableWords; wordCount >= MIN_OVERLAP_MATCH_WORDS; wordCount -= 1) {
+      let matchCount = 0;
+
+      for (let index = 0; index < wordCount; index += 1) {
+        const prevWord = normalizeWordForFuzzy(previousWords[previousWords.length - wordCount + index]);
+        const nextWord = normalizeWordForFuzzy(nextWords[startOffset + index]);
+        if (prevWord.length > 0 && prevWord === nextWord) {
+          matchCount += 1;
+        }
       }
-    }
 
-    if (matchCount / wordCount >= FUZZY_MATCH_THRESHOLD) {
-      return wordCount;
+      if (matchCount / wordCount >= FUZZY_MATCH_THRESHOLD) {
+        if (
+          wordCount > bestWordCount ||
+          (wordCount === bestWordCount && startOffset < bestStartOffset)
+        ) {
+          bestWordCount = wordCount;
+          bestStartOffset = startOffset;
+        }
+        break;
+      }
     }
   }
 
-  return 0;
+  if (bestWordCount === 0) {
+    return 0;
+  }
+
+  return bestStartOffset + bestWordCount;
 };
 
 const findPartialOverlapWordCount = (previousText: string, nextText: string) => {
@@ -103,6 +165,92 @@ const removeLeadingWords = (text: string, wordCount: number) => {
 
   const words = toWords(text);
   return words.slice(wordCount).join(' ');
+};
+
+/**
+ * Post-merge global deduplication pass.
+ *
+ * Scans the fully merged text left-to-right and removes any passage that
+ * appears more than once within DEDUP_MAX_DISTANCE_WORDS words of its first
+ * occurrence. This catches two failure modes that the per-seam overlap
+ * detector cannot fix:
+ *
+ *  1. The per-seam fuzzy match failed (e.g. the fuzz gap was too large) and
+ *     an overlap block was concatenated instead of removed.
+ *  2. The model looped within a single chunk, producing the same paragraph
+ *     2-3 times before continuing; those loops survive the seam merge
+ *     unchanged.
+ *
+ * Algorithm: O(n × DEDUP_MAX_DISTANCE_WORDS) — fast even for long lectures.
+ * For each kept word at position i, we look forward for a run of at least
+ * DEDUP_ANCHOR_WORDS words that match at DEDUP_MATCH_THRESHOLD or better.
+ * When found, the full extent of the matching run is marked for removal.
+ * Only the SECOND occurrence is removed; the first is always kept.
+ */
+const removeRepeatedPassages = (
+  text: string
+): { cleanedText: string; removedPassageCount: number } => {
+  const words = toWords(text);
+  if (words.length < DEDUP_ANCHOR_WORDS * 3) {
+    return { cleanedText: text, removedPassageCount: 0 };
+  }
+
+  const norm = words.map(normalizeWordForFuzzy);
+  const keep = new Array<boolean>(words.length).fill(true);
+  let removedPassageCount = 0;
+
+  for (let i = 0; i < words.length - DEDUP_ANCHOR_WORDS; i += 1) {
+    if (!keep[i] || norm[i].length === 0) continue;
+
+    const jMax = Math.min(
+      i + DEDUP_ANCHOR_WORDS + DEDUP_MAX_DISTANCE_WORDS,
+      words.length - DEDUP_ANCHOR_WORDS
+    );
+
+    for (let j = i + DEDUP_ANCHOR_WORDS; j < jMax; j += 1) {
+      if (!keep[j] || norm[j] !== norm[i]) continue;
+
+      // Verify the full anchor window.
+      const anchorLen = Math.min(DEDUP_ANCHOR_WORDS, words.length - j);
+      let anchorMatches = 0;
+      for (let k = 0; k < anchorLen; k += 1) {
+        if (
+          keep[j + k] &&
+          norm[i + k].length > 0 &&
+          norm[i + k] === norm[j + k]
+        ) {
+          anchorMatches += 1;
+        }
+      }
+      if (anchorMatches / anchorLen < DEDUP_MATCH_THRESHOLD) continue;
+
+      // Extend the match as far as consecutive words agree.
+      let dupLen = 0;
+      while (
+        i + dupLen < words.length &&
+        j + dupLen < words.length &&
+        keep[j + dupLen] &&
+        norm[i + dupLen].length > 0 &&
+        norm[i + dupLen] === norm[j + dupLen]
+      ) {
+        dupLen += 1;
+      }
+
+      if (dupLen < DEDUP_ANCHOR_WORDS) continue;
+
+      // Mark the second occurrence for removal.
+      for (let k = 0; k < dupLen; k += 1) {
+        keep[j + k] = false;
+      }
+      removedPassageCount += 1;
+      break; // One duplicate removed per anchor; move to i+1.
+    }
+  }
+
+  const cleanedText = normalizeWhitespace(
+    words.filter((_, idx) => keep[idx]).join(' ')
+  );
+  return { cleanedText, removedPassageCount };
 };
 
 const mergeRawChunkTexts = (chunks: AudioChunkDocument[]) => {
@@ -149,6 +297,8 @@ const mergeRawChunkTexts = (chunks: AudioChunkDocument[]) => {
         previousChunkId: chunks[index - 1].chunkId,
         currentChunkId: chunk.chunkId,
         removedWords: fuzzyOverlapWords,
+        fuzzyThreshold: FUZZY_MATCH_THRESHOLD,
+        slidePrefixMaxWords: SLIDING_NEXT_PREFIX_MAX_WORDS,
       });
 
       const trimmedChunkText = removeLeadingWords(chunkText, fuzzyOverlapWords);
@@ -177,11 +327,25 @@ const mergeRawChunkTexts = (chunks: AudioChunkDocument[]) => {
     mergedText = `${mergedText} ${chunkText}`;
   });
 
+  // ── Global deduplication pass ───────────────────────────────────────────
+  // Remove any duplicate passages that the per-seam detector missed.
+  const { cleanedText: dedupedText, removedPassageCount } = removeRepeatedPassages(
+    normalizeWhitespace(mergedText)
+  );
+
+  if (removedPassageCount > 0) {
+    warnings.add('global_dedup_applied');
+    logger.warn(`Global dedup removed ${removedPassageCount} duplicate passage(s) from merged transcript.`, {
+      removedPassageCount,
+    });
+  }
+
   return {
-    mergedText: normalizeWhitespace(mergedText),
+    mergedText: dedupedText,
     sourceChunkIds,
     warnings: Array.from(warnings),
     totalRemovedWords,
+    removedPassageCount,
     overlapDiagnostics,
   };
 };
@@ -262,9 +426,14 @@ export const mergeRawTranscript = onTaskDispatched(
         metadata: {
           attemptId,
           leaseOwner,
-          mergeStrategy: 'exact-word-overlap',
+          mergeStrategy: 'fuzzy-overlap-slide-v2',
           minOverlapMatchWords: MIN_OVERLAP_MATCH_WORDS,
           maxOverlapSearchWords: MAX_OVERLAP_SEARCH_WORDS,
+          fuzzyMatchThreshold: FUZZY_MATCH_THRESHOLD,
+          slidePrefixMaxWords: SLIDING_NEXT_PREFIX_MAX_WORDS,
+          dedupAnchorWords: DEDUP_ANCHOR_WORDS,
+          dedupMaxDistanceWords: DEDUP_MAX_DISTANCE_WORDS,
+          dedupMatchThreshold: DEDUP_MATCH_THRESHOLD,
           processingVersion: BACKEND_DEFAULTS.processingVersion,
         },
       } satisfies TranscriptArtifactDocument,
@@ -289,11 +458,22 @@ export const mergeRawTranscript = onTaskDispatched(
         sourceChunkIds,
         warnings,
         totalRemovedWords,
+        removedPassageCount,
         overlapDiagnostics,
       } = mergeRawChunkTexts(chunks);
 
       const wordCount = countWords(mergedText);
       const previewText = buildPreviewText(mergedText);
+
+      logger.info('RAW_MERGED_FULL_TEXT_BEFORE_FORMAT', {
+        uid,
+        jobId,
+        wordCount,
+        chunkCount: chunks.length,
+        removedOverlapWords: totalRemovedWords,
+        removedDuplicatePassages: removedPassageCount,
+        fullRawText: mergedText,
+      });
       const completedAt = Timestamp.now();
       let storagePath: string | undefined;
       let inlineText: string | undefined;
@@ -326,9 +506,15 @@ export const mergeRawTranscript = onTaskDispatched(
           metadata: {
             attemptId,
             leaseOwner,
-            mergeStrategy: 'exact-word-overlap',
+            mergeStrategy: 'fuzzy-overlap-slide-v2',
             minOverlapMatchWords: MIN_OVERLAP_MATCH_WORDS,
             maxOverlapSearchWords: MAX_OVERLAP_SEARCH_WORDS,
+            fuzzyMatchThreshold: FUZZY_MATCH_THRESHOLD,
+            slidePrefixMaxWords: SLIDING_NEXT_PREFIX_MAX_WORDS,
+            dedupAnchorWords: DEDUP_ANCHOR_WORDS,
+            dedupMaxDistanceWords: DEDUP_MAX_DISTANCE_WORDS,
+            dedupMatchThreshold: DEDUP_MATCH_THRESHOLD,
+            removedDuplicatePassages: removedPassageCount,
             overlapDiagnostics,
             processingVersion: BACKEND_DEFAULTS.processingVersion,
           },
@@ -397,6 +583,7 @@ export const mergeRawTranscript = onTaskDispatched(
         wordCount,
         chunkCount: chunks.length,
         removedOverlapWords: totalRemovedWords,
+        removedDuplicatePassages: removedPassageCount,
         warnings,
       });
     } catch (error) {

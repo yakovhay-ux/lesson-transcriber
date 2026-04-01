@@ -5,6 +5,10 @@ declare global {
   interface Window {
     gapi: {
       load: (module: string, callback: () => void) => void;
+      /** Present after gapi.client loads (OAuth token for Drive export, etc.). */
+      client?: {
+        getToken: () => { access_token?: string } | null | undefined;
+      };
     };
     google: {
       accounts: {

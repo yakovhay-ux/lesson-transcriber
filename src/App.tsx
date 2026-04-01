@@ -1,13 +1,16 @@
-import React, { useState, useRef, useEffect } from "react";
-import { FileAudio, FileText, Loader2, Upload, CheckCircle2, Clock, Link as LinkIcon, Trash2, ChevronDown, ChevronUp, History, RefreshCw, Key, Play, GripVertical, ArrowUpDown, Download, Check, Columns, Music, Video, Copy, Undo2, BookOpen, Users, Sparkles, Edit2, MoreVertical, Share2, MessageCircle, Mail, Printer, Bug, X, Settings, AlertTriangle, Lightbulb, Cloud, Archive } from "lucide-react";
+import React, { useState, useRef, useEffect, useTransition } from "react";
+import { FileAudio, FileText, Loader2, Upload, CheckCircle2, Clock, Link as LinkIcon, Trash2, ChevronDown, ChevronUp, History, RefreshCw, Key, Play, GripVertical, ArrowUpDown, Download, Check, Columns, Music, Video, Copy, Undo2, BookOpen, Users, Sparkles, Edit2, MoreVertical, Share2, MessageCircle, Mail, Printer, Bug, X, Settings, AlertTriangle, Lightbulb, Cloud, Archive, ListOrdered } from "lucide-react";
 import { Toaster, toast } from 'sonner';
 import { formatLesson, continueTranscription, setApiKey } from "./services/geminiService";
 import { DrivePicker } from "./DrivePicker";
+import { ExtractionProgress, extractionProgressClear, extractionProgressEmit } from "./components/ExtractionProgress";
+import { QueuePanel, WorkQueueItem, QueueItemMode } from "./components/QueuePanel";
+import { ProcessModeDialog } from "./components/ProcessModeDialog";
 import { exportToWord, exportToTxt, exportToPdf, shareToWhatsApp, shareToEmail, shareViaWebShare, exportToGoogleDrive, ExportItem } from "./utils/exportUtils";
 import { buildHistoryBackupFile, mergeHistoryCollections, parseHistoryBackupFile, stripNonBackupFields } from "./utils/historyBackup";
 import { clearLocalStorage, getLocalStorageItem, parseLocalStorageJSON, setLocalStorageItem, setLocalStorageJSONArray } from "./utils/storage";
 import { set as idbSet, get as idbGet, del as idbDel } from 'idb-keyval';
-import { auth, db, loginWithGoogle, logout as firebaseLogout, handleFirestoreError, OperationType } from "./firebase";
+import { auth, db, loginWithGoogle, logout as firebaseLogout } from "./firebase";
 import { onAuthStateChanged, User } from "firebase/auth";
 import { collection, query, where, onSnapshot, doc, setDoc, deleteDoc, writeBatch, getDocs, getDoc, updateDoc } from "firebase/firestore";
 import { motion, AnimatePresence } from "motion/react";
@@ -76,6 +79,8 @@ interface ShareModalProps {
 
 const APP_VERSION = '5.32';
 const HISTORY_STORAGE_KEY = 'transcriptionHistory';
+/** אם אין סנאפשוט תוך זמן זה — מאפשרים שמירת היסטוריה ל-localStorage בלי לחסום לנצח */
+const FIRESTORE_HYDRATION_FALLBACK_MS = 12_000;
 const IS_LOCAL_SERVER = typeof window !== 'undefined' &&
   (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
 
@@ -156,7 +161,7 @@ const downloadJsonFile = (fileName: string, jsonContent: string) => {
 
 // Firestore document limit is 1MB. To be safe, truncate large string fields.
 const FIRESTORE_MAX_STRING_CHARS = 400_000;
-const LARGE_TEXT_FIELDS = new Set(['resultText', 'formattedText', 'rawText', 'rawContent']);
+const LARGE_TEXT_FIELDS = new Set(['resultText', 'formattedText', 'rawText', 'rawContent', 'originalText']);
 
 const sanitizeFirestorePayload = (value: Record<string, unknown>): Record<string, unknown> => {
   return Object.fromEntries(
@@ -252,6 +257,38 @@ const slimForStorage = (item: TranscriptionItem): Omit<TranscriptionItem, typeof
 
 const normalizeFirestoreHistoryItem = (item: Record<string, unknown>, id: string): TranscriptionItem => {
   return normalizeHistoryItemRecord({ ...item, id }, { treatProcessingAsError: false });
+};
+
+/** Long transcript strings: compare length only to avoid scanning MB per snapshot. */
+const LONG_TEXT_LEN_FOR_SNAPSHOT_EQ = 4096;
+
+/** Same UI data → reuse object reference so list memo skips unchanged cards. */
+const historyItemsVisualEqual = (a: TranscriptionItem, b: TranscriptionItem): boolean => {
+  if (a === b) return true;
+  const keys = new Set([
+    ...(Object.keys(a) as (keyof TranscriptionItem)[]),
+    ...(Object.keys(b) as (keyof TranscriptionItem)[]),
+  ]);
+  for (const key of keys) {
+    const va = a[key];
+    const vb = b[key];
+    if (va === vb) continue;
+    if (typeof va === 'string' && typeof vb === 'string') {
+      if (va.length !== vb.length) return false;
+      if (va.length > LONG_TEXT_LEN_FOR_SNAPSHOT_EQ) continue;
+      if (va !== vb) return false;
+      continue;
+    }
+    if (Array.isArray(va) && Array.isArray(vb)) {
+      if (va.length !== vb.length) return false;
+      for (let i = 0; i < va.length; i++) {
+        if (va[i] !== vb[i]) return false;
+      }
+      continue;
+    }
+    return false;
+  }
+  return true;
 };
 
 const shouldPushLocalItemToCloud = (localItem: TranscriptionItem, cloudItem?: Record<string, unknown>) => {
@@ -551,6 +588,39 @@ export const reportRuntimeError = (type: string, msg: string, err?: unknown) => 
   return entry;
 };
 
+/** Fetch / Firestore / AI Studio may reject with AbortError on refresh or React Strict Mode teardown — not a user-facing bug. */
+const isAbortLikeRejection = (reason: unknown): boolean => {
+  if (reason == null) {
+    return false;
+  }
+  if (typeof DOMException !== 'undefined' && reason instanceof DOMException && reason.name === 'AbortError') {
+    return true;
+  }
+  if (reason instanceof Error && reason.name === 'AbortError') {
+    return true;
+  }
+  const name =
+    typeof reason === 'object' && reason !== null && 'name' in reason
+      ? String((reason as { name: unknown }).name)
+      : '';
+  const message =
+    reason instanceof Error
+      ? reason.message
+      : typeof reason === 'string'
+        ? reason
+        : typeof reason === 'object' && reason !== null && 'message' in reason
+          ? String((reason as { message: unknown }).message)
+          : '';
+  if (name === 'AbortError' || message === 'AbortError') {
+    return true;
+  }
+  const lower = message.toLowerCase();
+  if (lower.includes('user aborted') || lower.includes('the user aborted a request')) {
+    return true;
+  }
+  return false;
+};
+
 window.__reportRuntimeError = reportRuntimeError;
 
 if (!window.__appRuntimeErrorListenersRegistered) {
@@ -562,6 +632,10 @@ if (!window.__appRuntimeErrorListenersRegistered) {
 
   window.addEventListener('unhandledrejection', (event) => {
     const reason = event.reason;
+    if (isAbortLikeRejection(reason)) {
+      event.preventDefault();
+      return;
+    }
     const message = reason instanceof Error
       ? reason.message
       : typeof reason === 'string'
@@ -672,6 +746,14 @@ const DebugLogModal: React.FC<{ isOpen: boolean; onClose: () => void }> = ({ isO
   );
 };
 
+function isFirestorePermissionLikeError(error: unknown): boolean {
+  const code =
+    error && typeof error === 'object' && 'code' in error
+      ? String((error as { code: unknown }).code)
+      : '';
+  return code === 'permission-denied' || code === 'unauthenticated';
+}
+
 export default function App() {
   const [inputType, setInputType] = useState<InputType>('text');
   const [transcriptionType, setTranscriptionType] = useState<TranscriptionType>('lesson');
@@ -680,7 +762,13 @@ export default function App() {
   const [isAuthReady, setIsAuthReady] = useState(false);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
-  const [mainTab, setMainTab] = useState<'new' | 'history'>('new');
+  /** אחרי סנאפשוט ראשון מ-Firestore או timeout — מאפשר שמירת cache ל-localStorage בלי לדרוס לפני ענן */
+  const [historyCloudHydrated, setHistoryCloudHydrated] = useState(false);
+  /** נקבע רק אחרי onSnapshot מוצלח ראשון — מפעיל דחיפה מקומית→ענן עם state מעודכן (לא readCachedHistory ישן) */
+  const [firestoreInitialSnapshotDone, setFirestoreInitialSnapshotDone] = useState(false);
+  const isFirstFirestoreHistorySnapshotRef = useRef(true);
+  const mergeLocalAfterHydrationDoneRef = useRef(false);
+  const [mainTab, setMainTab] = useState<'new' | 'history' | 'queue'>('new');
   const [inputFile, setInputFile] = useState<File | null>(null);
   const [pendingFiles, setPendingFiles] = useState<File[]>([]);
   const [isWizardOpen, setIsWizardOpen] = useState(false);
@@ -695,6 +783,49 @@ export default function App() {
   const [history, setHistory] = useState<TranscriptionItem[]>(() => readCachedHistory());
   const historyRef = useRef<TranscriptionItem[]>(history);
   useEffect(() => { historyRef.current = history; }, [history]);
+  const [, startHistoryTransition] = useTransition();
+  /** Coalesce high-frequency UI patches during processing (one setState per animation frame). */
+  const processingUiPendingRef = useRef<Record<string, Partial<TranscriptionItem>>>({});
+  const processingUiRafRef = useRef<Record<string, number>>({});
+
+  const flushProcessingUiRafForId = (itemId: string) => {
+    const handle = processingUiRafRef.current[itemId];
+    if (handle != null) {
+      cancelAnimationFrame(handle);
+      delete processingUiRafRef.current[itemId];
+    }
+  };
+
+  const applyHistoryItemPatch = (itemId: string, patch: Partial<TranscriptionItem>) => {
+    if (patch.status === 'completed' || patch.status === 'error') {
+      extractionProgressClear(itemId);
+    }
+    const extractedWords = patch.rawWordCount ?? patch.originalWordCount;
+    if (typeof extractedWords === 'number' && Number.isFinite(extractedWords)) {
+      extractionProgressEmit(itemId, extractedWords);
+    }
+    startHistoryTransition(() => {
+      setHistory((prev) =>
+        prev.map((item) => (item.id === itemId ? { ...item, ...patch } : item))
+      );
+    });
+  };
+
+  const scheduleProcessingUiFlush = (itemId: string) => {
+    if (processingUiRafRef.current[itemId] != null) {
+      return;
+    }
+    processingUiRafRef.current[itemId] = requestAnimationFrame(() => {
+      delete processingUiRafRef.current[itemId];
+      const pending = processingUiPendingRef.current[itemId];
+      delete processingUiPendingRef.current[itemId];
+      if (pending == null) {
+        return;
+      }
+      applyHistoryItemPatch(itemId, pending);
+    });
+  };
+
   // Load files from IndexedDB on mount
   useEffect(() => {
     const loadFiles = async () => {
@@ -779,6 +910,18 @@ export default function App() {
   const [latestRuntimeError, setLatestRuntimeError] = useState<DebugLogEntry | null>(() => getLatestDebugLogEntry());
   const [showRuntimeErrorOverlay, setShowRuntimeErrorOverlay] = useState(() => getLatestDebugLogEntry() !== null);
   const [activeMenuId, setActiveMenuId] = useState<string | null>(null);
+
+  // ─── תור עבודה sequential ───────────────────────────────────────────────
+  const workQueueRef = useRef<WorkQueueItem[]>([]);
+  const [workQueue, setWorkQueue] = useState<WorkQueueItem[]>([]);
+  const isRunningQueueRef = useRef(false);
+  // refs לפונקציות העיבוד — מבטיח שה-queue runner תמיד קורא לגרסה העדכנית
+  const handleProcessItemRef   = useRef<(id: string, forceRestart?: boolean) => Promise<void>>(async () => {});
+  const handleReprocessTextRef = useRef<(id: string) => Promise<void>>(async () => {});
+  // dialog בחירת מצב עיבוד
+  const [showProcessModeDialog, setShowProcessModeDialog] = useState(false);
+  const [pendingQueueIds, setPendingQueueIds] = useState<string[]>([]);
+  // ────────────────────────────────────────────────────────────────────────
 
   const [rightPaneWidth, setRightPaneWidth] = useState(40);
   const [isResizing, setIsResizing] = useState(false);
@@ -889,78 +1032,26 @@ export default function App() {
 
     if (user) {
       setIsSyncing(true);
-      
-      // 1. Merge local data to Firestore on first login
-      const mergeLocalData = async () => {
-        try {
-          const localHistory = readCachedHistory();
-          
-          if (localHistory.length > 0) {
-            // Get current cloud data once to compare
-            const cloudDocs = await getDocs(query(collection(db, "transcriptions"), where("uid", "==", user.uid)));
-            const cloudItemsMap = new Map<string, Record<string, unknown>>();
-            cloudDocs.forEach(doc => cloudItemsMap.set(doc.id, doc.data()));
+      setHistoryCloudHydrated(false);
+      setFirestoreInitialSnapshotDone(false);
+      mergeLocalAfterHydrationDoneRef.current = false;
+      isFirstFirestoreHistorySnapshotRef.current = true;
 
-            const batch = writeBatch(db);
-            let itemsPushed = 0;
+      let hydrationFallbackTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+        hydrationFallbackTimer = null;
+        setHistoryCloudHydrated((prev) => (prev ? prev : true));
+      }, FIRESTORE_HYDRATION_FALLBACK_MS);
 
-            for (const localItem of localHistory) {
-              const cloudItem = cloudItemsMap.get(localItem.id);
-              if (shouldPushLocalItemToCloud(localItem, cloudItem)) {
-                const docRef = doc(db, "transcriptions", localItem.id);
-                batch.set(docRef, sanitizeFirestorePayload({ ...localItem, uid: user.uid, updatedAt: getItemTimestamp(localItem) || Date.now() }), { merge: true });
-                itemsPushed++;
-              }
-            }
-
-            if (itemsPushed > 0) {
-              try {
-                await batch.commit();
-                toast.success(itemsPushed === localHistory.length ? 'התמלולים המקומיים סונכרנו בהצלחה לענן' : `סונכרנו ${itemsPushed} תמלולים עדכניים לענן`);
-              } catch (batchError: any) {
-                if (batchError?.code === 'failed-precondition' || batchError?.code === 'resource-exhausted') {
-                  toast.info(`${itemsPushed} תמלולים בהמתנה לעלויה לענן בעת שיהיה זמין`);
-                } else {
-                  throw batchError;
-                }
-              }
-            }
-          }
-
-          // Merge folders
-          const localFolders = parseLocalStorageJSON<string[]>(FOLDER_ORDER_STORAGE_KEY, []);
-          if (localFolders.length > 0) {
-            const docSnap = await getDoc(doc(db, "users", user.uid));
-            const cloudFolders = docSnap.exists() ? docSnap.data()?.customFolderOrder || [] : [];
-            const hasNewFolders = localFolders.some((f: string) => !cloudFolders.includes(f));
-            if (hasNewFolders) {
-              const mergedFolders = Array.from(new Set([...cloudFolders, ...localFolders]));
-              try {
-                await setDoc(doc(db, "users", user.uid), { customFolderOrder: mergedFolders }, { merge: true });
-              } catch (folderError: any) {
-                if (folderError?.code === 'failed-precondition' || folderError?.code === 'resource-exhausted') {
-                  console.warn('Folder sync queued for later');
-                } else {
-                  throw folderError;
-                }
-              }
-            }
-          }
-        } catch (error: any) {
-          if (error?.code !== 'failed-precondition' && error?.code !== 'resource-exhausted') {
-            console.error("Error merging local data:", error);
-            toast.error('שגיאה בסנכרון התמלולים');
-          }
-        } finally {
-          setIsSyncing(false);
+      const clearHydrationFallbackTimer = () => {
+        if (hydrationFallbackTimer != null) {
+          clearTimeout(hydrationFallbackTimer);
+          hydrationFallbackTimer = null;
         }
       };
-      
-      mergeLocalData();
 
       // 2. Listen for changes in Firestore with retry logic
       let retryCount = 0;
-      let retryTimeout: NodeJS.Timeout;
+      let retryTimeout: ReturnType<typeof setTimeout> | undefined;
       // Track the active listener so retries cancel the previous one (no leak).
       let activeUnsubscribe: (() => void) | null = null;
 
@@ -975,26 +1066,40 @@ export default function App() {
           q,
           (snapshot) => {
             retryCount = 0; // Reset on successful connection
+            const isFirstSnapshot = isFirstFirestoreHistorySnapshotRef.current;
+            const changedDocIds = new Set(snapshot.docChanges().map((c) => c.doc.id));
             setHistory(prev => {
               const cloudItems = snapshot.docs.map((cloudDoc) => normalizeFirestoreHistoryItem(cloudDoc.data(), cloudDoc.id));
               const cloudIds = new Set(cloudItems.map((item) => item.id));
-              
+
               // Firestore is authoritative for synced records; keep only local UI-only fields.
-              const merged = cloudItems.map(cloudItem => {
-                const localItem = prev.find(item => item.id === cloudItem.id);
-                if (localItem) {
-                  return {
-                    ...cloudItem,
-                    rawFile: localItem.rawFile || cloudItem.rawFile,
-                    isExpanded: localItem.isExpanded ?? cloudItem.isExpanded,
-                  };
+              const merged = cloudItems.map((cloudItem) => {
+                const localItem = prev.find((item) => item.id === cloudItem.id);
+                if (!isFirstSnapshot && localItem && !changedDocIds.has(cloudItem.id)) {
+                  return localItem;
                 }
-                return cloudItem;
+                const mergedItem = localItem
+                  ? {
+                      ...cloudItem,
+                      rawFile: localItem.rawFile || cloudItem.rawFile,
+                      isExpanded: localItem.isExpanded ?? cloudItem.isExpanded,
+                    }
+                  : cloudItem;
+                if (localItem && historyItemsVisualEqual(localItem, mergedItem)) {
+                  return localItem;
+                }
+                return mergedItem;
               });
 
               const localOnly = prev.filter((localItem) => !cloudIds.has(localItem.id));
               return [...merged, ...localOnly].sort((a, b) => b.date - a.date);
             });
+            if (isFirstSnapshot) {
+              isFirstFirestoreHistorySnapshotRef.current = false;
+              clearHydrationFallbackTimer();
+              setHistoryCloudHydrated(true);
+              setFirestoreInitialSnapshotDone(true);
+            }
             setIsSyncing(false);
           },
           (error: any) => {
@@ -1018,15 +1123,88 @@ export default function App() {
       setupSync();
 
       return () => {
-        clearTimeout(retryTimeout);
+        clearHydrationFallbackTimer();
+        if (retryTimeout !== undefined) clearTimeout(retryTimeout);
         if (activeUnsubscribe) activeUnsubscribe();
         activeUnsubscribe = null;
       };
     } else {
       // Load from local storage when logged out
       setHistory(readCachedHistory());
+      setHistoryCloudHydrated(false);
+      setFirestoreInitialSnapshotDone(false);
     }
   }, [user, isAuthReady]);
+
+  // אחרי סנאפשוט ראשון מוצלח — דחיפת מקומי→ענן לפי state מעודכן (לא cache דיסק לפני הידרציה)
+  useEffect(() => {
+    if (!isAuthReady || !user || !firestoreInitialSnapshotDone) return;
+    if (mergeLocalAfterHydrationDoneRef.current) return;
+    mergeLocalAfterHydrationDoneRef.current = true;
+
+    const mergeLocalDataAfterHydration = async () => {
+      try {
+        const localHistory = historyRef.current;
+
+        if (localHistory.length > 0) {
+          const cloudDocs = await getDocs(query(collection(db, "transcriptions"), where("uid", "==", user.uid)));
+          const cloudItemsMap = new Map<string, Record<string, unknown>>();
+          cloudDocs.forEach((d) => cloudItemsMap.set(d.id, d.data()));
+
+          const batch = writeBatch(db);
+          let itemsPushed = 0;
+
+          for (const localItem of localHistory) {
+            const cloudItem = cloudItemsMap.get(localItem.id);
+            if (shouldPushLocalItemToCloud(localItem, cloudItem)) {
+              const docRef = doc(db, "transcriptions", localItem.id);
+              batch.set(docRef, sanitizeFirestorePayload({ ...localItem, uid: user.uid, updatedAt: getItemTimestamp(localItem) || Date.now() }), { merge: true });
+              itemsPushed++;
+            }
+          }
+
+          if (itemsPushed > 0) {
+            try {
+              await batch.commit();
+              toast.success(itemsPushed === localHistory.length ? 'התמלולים המקומיים סונכרנו בהצלחה לענן' : `סונכרנו ${itemsPushed} תמלולים עדכניים לענן`);
+            } catch (batchError: any) {
+              if (batchError?.code === 'failed-precondition' || batchError?.code === 'resource-exhausted') {
+                toast.info(`${itemsPushed} תמלולים בהמתנה לעלויה לענן בעת שיהיה זמין`);
+              } else {
+                throw batchError;
+              }
+            }
+          }
+        }
+
+        const localFolders = parseLocalStorageJSON<string[]>(FOLDER_ORDER_STORAGE_KEY, []);
+        if (localFolders.length > 0) {
+          const docSnap = await getDoc(doc(db, "users", user.uid));
+          const cloudFolders = docSnap.exists() ? docSnap.data()?.customFolderOrder || [] : [];
+          const hasNewFolders = localFolders.some((f: string) => !cloudFolders.includes(f));
+          if (hasNewFolders) {
+            const mergedFolders = Array.from(new Set([...cloudFolders, ...localFolders]));
+            try {
+              await setDoc(doc(db, "users", user.uid), { customFolderOrder: mergedFolders }, { merge: true });
+            } catch (folderError: any) {
+              if (folderError?.code === 'failed-precondition' || folderError?.code === 'resource-exhausted') {
+                console.warn('Folder sync queued for later');
+              } else {
+                throw folderError;
+              }
+            }
+          }
+        }
+      } catch (error: any) {
+        if (error?.code !== 'failed-precondition' && error?.code !== 'resource-exhausted') {
+          console.error("Error merging local data:", error);
+          toast.error('שגיאה בסנכרון התמלולים');
+        }
+      }
+    };
+
+    void mergeLocalDataAfterHydration();
+  }, [user, isAuthReady, firestoreInitialSnapshotDone]);
 
   // Save to Firestore or LocalStorage
   const saveItem = async (item: TranscriptionItem) => {
@@ -1073,6 +1251,23 @@ export default function App() {
         }
       }
     }
+  };
+
+  /** setDoc merge מלא (כמו saveItem) — עדיף על batch.update שיכול להיכשל מול isValidTranscription אם המסמך בענן חסר שדות חובה */
+  const mergeTranscriptionToCloud = async (item: TranscriptionItem, overrides: Partial<TranscriptionItem>) => {
+    if (!user) return;
+    const forCloud = stripNonBackupFields({
+      ...item,
+      ...overrides,
+      uid: user.uid,
+      id: item.id,
+      updatedAt: Date.now(),
+    } as TranscriptionItem & { uid: string });
+    await setDoc(
+      doc(db, 'transcriptions', item.id),
+      sanitizeFirestorePayload(forCloud as Record<string, unknown>),
+      { merge: true }
+    );
   };
 
   const handleLogin = async () => {
@@ -1297,20 +1492,26 @@ export default function App() {
 
   useEffect(() => {
     const checkKey = async () => {
-      // Check local storage first
-      if (getLocalStorageItem(API_KEY_STORAGE_KEY)) {
-        setHasApiKey(true);
-        return;
-      }
-      
-      // Then check AI Studio environment
-      if (window.aistudio?.hasSelectedApiKey) {
-        const hasKey = await window.aistudio.hasSelectedApiKey();
-        
-        if (hasKey) setHasApiKey(true);
+      try {
+        // Check local storage first
+        if (getLocalStorageItem(API_KEY_STORAGE_KEY)) {
+          setHasApiKey(true);
+          return;
+        }
+
+        // Then check AI Studio environment
+        if (window.aistudio?.hasSelectedApiKey) {
+          const hasKey = await window.aistudio.hasSelectedApiKey();
+
+          if (hasKey) setHasApiKey(true);
+        }
+      } catch (e) {
+        if (!isAbortLikeRejection(e)) {
+          console.warn('API key probe failed', e);
+        }
       }
     };
-    checkKey();
+    void checkKey();
   }, []);
   const handleConnectKey = () => {
     console.log("Opening API Key Dialog");
@@ -1326,73 +1527,117 @@ export default function App() {
   };
 
   // Save history to local storage when it changes (always, to act as local cache)
+  const HISTORY_LOCAL_SAVE_DEBOUNCE_MS = 500;
   useEffect(() => {
-    if (isAuthReady && !isSyncing) {
-      setLocalStorageJSONArray(HISTORY_STORAGE_KEY, history, slimForStorage);
-    } else if (!user && isAuthReady) {
-      setLocalStorageJSONArray(HISTORY_STORAGE_KEY, history, slimForStorage);
+    const shouldPersistHistory =
+      (!user && isAuthReady) || (isAuthReady && !!user && historyCloudHydrated && !isSyncing);
+
+    let historySaveTimer: ReturnType<typeof setTimeout> | null = null;
+    if (shouldPersistHistory) {
+      historySaveTimer = setTimeout(() => {
+        setLocalStorageJSONArray(HISTORY_STORAGE_KEY, history, slimForStorage);
+      }, HISTORY_LOCAL_SAVE_DEBOUNCE_MS);
     }
-    
+
     if (customFolderOrder.length > 0) {
       setLocalStorageItem(FOLDER_ORDER_STORAGE_KEY, JSON.stringify(customFolderOrder));
     }
-  }, [history, customFolderOrder, isSyncing, isAuthReady, user]);
+
+    return () => {
+      if (historySaveTimer != null) {
+        clearTimeout(historySaveTimer);
+      }
+    };
+  }, [history, customFolderOrder, isSyncing, isAuthReady, user, historyCloudHydrated]);
   // Sync folders to Firestore
   const lastSyncedFolders = useRef<string[]>([]);
   useEffect(() => {
-    if (user && isAuthReady) {
-      const syncFolders = async () => {
-        // Only sync if folders actually changed from last sync
-        if (JSON.stringify(customFolderOrder) === JSON.stringify(lastSyncedFolders.current)) {
+    if (!isAuthReady || !user) return;
+
+    const syncFolders = async () => {
+      const currentUser = auth.currentUser;
+      if (!currentUser || currentUser.uid !== user.uid) {
+        return;
+      }
+
+      // Only sync if folders actually changed from last sync
+      if (JSON.stringify(customFolderOrder) === JSON.stringify(lastSyncedFolders.current)) {
+        return;
+      }
+
+      try {
+        // מבטיח שטוקן האימות מצורף לבקשות Firestore (מונע מרוץ מול onAuthStateChanged)
+        await currentUser.getIdToken();
+        await setDoc(doc(db, "users", currentUser.uid), { customFolderOrder }, { merge: true });
+
+        lastSyncedFolders.current = [...customFolderOrder];
+      } catch (error: unknown) {
+        if (isFirestorePermissionLikeError(error)) {
           return;
         }
+        console.error('Failed to sync folders', error);
+      }
+    };
 
-        try {
-          await setDoc(doc(db, "users", user.uid), { customFolderOrder }, { merge: true });
-  
-          lastSyncedFolders.current = [...customFolderOrder];
-        } catch (error) {
-          console.error("Failed to sync folders", error);
-        }
-      };
-      syncFolders();
-    }
+    void syncFolders();
   }, [customFolderOrder, user, isAuthReady]);
   // Listen for folder changes in Firestore
   useEffect(() => {
     if (!isAuthReady) return;
 
-    if (user) {
-      const unsubscribe = onSnapshot(doc(db, "users", user.uid), (docSnap) => {
-        if (docSnap.exists()) {
-          const data = docSnap.data();
-          if (data && data.customFolderOrder) {
-            const newFolders = data.customFolderOrder as string[];
-          
-            setCustomFolderOrder(newFolders);
-            lastSyncedFolders.current = [...newFolders];
-          }
-        }
-      }, (error) => {
-        console.error("Failed to listen for folders", error);
-      });
-      return () => unsubscribe();
-    } else {
-      // Load from local storage when logged out
+    if (!user) {
       const saved = getLocalStorageItem(FOLDER_ORDER_STORAGE_KEY);
- 
       if (saved) {
         try {
           setCustomFolderOrder(JSON.parse(saved));
-        } catch (e) {
+        } catch {
           setCustomFolderOrder([]);
         }
       } else {
         setCustomFolderOrder([]);
       }
+      return;
     }
+
+    const currentUser = auth.currentUser;
+    if (!currentUser || currentUser.uid !== user.uid) {
+      return;
+    }
+
+    const unsubscribe = onSnapshot(doc(db, 'users', currentUser.uid), (docSnap) => {
+      if (docSnap.exists()) {
+        const data = docSnap.data();
+        if (data && data.customFolderOrder) {
+          const newFolders = data.customFolderOrder as string[];
+          setCustomFolderOrder(newFolders);
+          lastSyncedFolders.current = [...newFolders];
+        }
+      }
+    }, (error) => {
+      if (isFirestorePermissionLikeError(error)) {
+        return;
+      }
+      console.error('Failed to listen for folders', error);
+    });
+    return () => unsubscribe();
   }, [user, isAuthReady]);
   const lastFirestoreUpdate = useRef<Record<string, number>>({});
+
+  /** Latest heavy text fields applied synchronously; used for one-shot Firestore flush on completed/error (avoids huge writes during processing). */
+  type FirestoreHeavySlice = Partial<
+    Pick<
+      TranscriptionItem,
+      | 'originalText'
+      | 'rawText'
+      | 'originalWordCount'
+      | 'rawWordCount'
+      | 'resultText'
+      | 'formattedText'
+      | 'resultWordCount'
+      | 'formattedWordCount'
+    >
+  >;
+  const pendingFirestoreHeavyRef = useRef<Record<string, FirestoreHeavySlice>>({});
 
   const stopElapsedTimer = (id: string) => {
     const timer = activeTimers.current[id];
@@ -1405,8 +1650,12 @@ export default function App() {
   const startElapsedTimer = (id: string, getElapsedTime: () => number) => {
     stopElapsedTimer(id);
     activeTimers.current[id] = setInterval(() => {
-      setHistory(prev => prev.map(item => item.id === id ? { ...item, elapsedTime: getElapsedTime() } : item));
-    }, 5000);
+      startHistoryTransition(() => {
+        setHistory((prev) =>
+          prev.map((item) => (item.id === id ? { ...item, elapsedTime: getElapsedTime() } : item))
+        );
+      });
+    }, 1000);
   };
 
   const updateHistoryItem = async (id: string, updates: Partial<TranscriptionItem>, skipFirestore: boolean = false) => {
@@ -1415,51 +1664,180 @@ export default function App() {
       updatedAt: Date.now(),
     };
 
+    const heavyFirestoreFieldKeys: (keyof FirestoreHeavySlice)[] = [
+      'originalText',
+      'rawText',
+      'originalWordCount',
+      'rawWordCount',
+      'resultText',
+      'formattedText',
+      'resultWordCount',
+      'formattedWordCount',
+    ];
+    for (const key of heavyFirestoreFieldKeys) {
+      if (key in updatesWithTimestamp && updatesWithTimestamp[key] !== undefined) {
+        pendingFirestoreHeavyRef.current[id] = {
+          ...pendingFirestoreHeavyRef.current[id],
+          [key]: updatesWithTimestamp[key] as FirestoreHeavySlice[typeof key],
+        };
+      }
+    }
+
     if ('status' in updatesWithTimestamp && updatesWithTimestamp.status && updatesWithTimestamp.status !== 'processing') {
       stopElapsedTimer(id);
     }
 
-    // Always update local state for immediate feedback
-    setHistory(prev => prev.map(item => item.id === id ? { ...item, ...updatesWithTimestamp } : item));
-    if (user && !skipFirestore) {
-      // Throttle frequent updates (like resultText or processedChunks) to once every 15 seconds
-      const now = Date.now();
-      const lastUpdate = lastFirestoreUpdate.current[id] || 0;
-      const isFrequentUpdate = 'resultText' in updatesWithTimestamp || 'processedChunks' in updatesWithTimestamp ||
-      'elapsedTime' in updatesWithTimestamp || 'statusMsg' in updatesWithTimestamp;
-      const isCriticalUpdate = 'status' in updatesWithTimestamp || 'folder' in updatesWithTimestamp ||
-      'isExpanded' in updatesWithTimestamp || 'title' in updatesWithTimestamp;
+    const prevItem = historyRef.current.find(i => i.id === id);
+    const wasProcessing = prevItem?.status === 'processing';
+    const newStatus = updatesWithTimestamp.status;
+    const isTerminalIncoming =
+      newStatus === 'completed' ||
+      newStatus === 'error' ||
+      (newStatus !== undefined && newStatus !== 'processing');
 
-      if (isFrequentUpdate && !isCriticalUpdate && now - lastUpdate < 15000) {
-        return;
-      }
+    const throttleKeys: (keyof TranscriptionItem)[] = [
+      'originalText',
+      'rawText',
+      'resultText',
+      'formattedText',
+      'statusMsg',
+      'processedChunks',
+      'originalWordCount',
+      'rawWordCount',
+      'resultWordCount',
+      'formattedWordCount',
+      'totalChunks',
+    ];
+    const touchesThrottleKey = throttleKeys.some(
+      (k) => k in updatesWithTimestamp && updatesWithTimestamp[k] !== undefined
+    );
 
-      lastFirestoreUpdate.current[id] = now;
+    const shouldThrottleUi =
+      wasProcessing && !isTerminalIncoming && touchesThrottleKey;
 
+    if (shouldThrottleUi) {
+      processingUiPendingRef.current[id] = {
+        ...processingUiPendingRef.current[id],
+        ...updatesWithTimestamp,
+      };
+      scheduleProcessingUiFlush(id);
+    } else {
+      flushProcessingUiRafForId(id);
+      const priorPending = processingUiPendingRef.current[id];
+      delete processingUiPendingRef.current[id];
+      const combined =
+        priorPending && Object.keys(priorPending).length > 0
+          ? { ...priorPending, ...updatesWithTimestamp }
+          : updatesWithTimestamp;
+      applyHistoryItemPatch(id, combined);
+    }
+
+    if (!user || skipFirestore) {
+      return;
+    }
+
+    const mergedForLogic = prevItem
+      ? { ...prevItem, ...updatesWithTimestamp }
+      : ({ id, ...updatesWithTimestamp } as TranscriptionItem);
+
+    const isTerminalFirestore =
+      updatesWithTimestamp.status === 'completed' || updatesWithTimestamp.status === 'error';
+
+    if (isTerminalFirestore) {
+      const pendingHeavy = pendingFirestoreHeavyRef.current[id] || {};
+      delete pendingFirestoreHeavyRef.current[id];
+      const base = prevItem ?? ({ id } as TranscriptionItem);
+      const fullDocument = {
+        ...base,
+        ...updatesWithTimestamp,
+        ...pendingHeavy,
+        uid: user.uid,
+        updatedAt: updatesWithTimestamp.updatedAt ?? Date.now(),
+      };
       try {
-        // Use updateDoc for partial updates to avoid stale state issues
-        await updateDoc(doc(db, "transcriptions", id), sanitizeFirestorePayload(updatesWithTimestamp as Record<string, unknown>));
+        await setDoc(
+          doc(db, 'transcriptions', id),
+          sanitizeFirestorePayload(fullDocument as unknown as Record<string, unknown>),
+          { merge: true }
+        );
+        lastFirestoreUpdate.current[id] = Date.now();
       } catch (error: any) {
-        // If quota exceeded or network error, just log it - local state is already updated
         if (error?.code === 'failed-precondition' || error?.code === 'resource-exhausted' || error?.code === 'PERMISSION_DENIED') {
-          console.warn('Firestore unavailable for update, item updated locally:', error?.code);
+          console.warn('Firestore unavailable for terminal flush, item updated locally:', error?.code);
         } else {
-          // If updateDoc fails (e.g. document doesn't exist yet), fallback to setDoc with merge
-          try {
-            const item = historyRef.current.find(i => i.id === id);
-            if (item) {
-              await setDoc(
-                doc(db, "transcriptions", id),
-                sanitizeFirestorePayload({ ...item, ...updatesWithTimestamp, uid: user.uid }),
-                { merge: true }
-              );
-            }
-          } catch (innerError: any) {
-            if (innerError?.code === 'failed-precondition' || innerError?.code === 'resource-exhausted' || innerError?.code === 'PERMISSION_DENIED') {
-              console.warn('Firestore unavailable, update saved locally:', innerError?.code);
-            } else {
-              console.error('Error updating item:', innerError);
-            }
+          console.error('Error on terminal Firestore flush:', error);
+        }
+      }
+      return;
+    }
+
+    const suppressHeavyForFirestore = mergedForLogic.status === 'processing';
+    const firestorePayload: Partial<TranscriptionItem> = { ...updatesWithTimestamp };
+    if (suppressHeavyForFirestore) {
+      /** איפוס מקור מפורש בתחילת חילוץ מחדש — חייב להישלח לענן, אחרת onSnapshot מחזיר originalText ישן ודורס את ה-UI */
+      const explicitClearRawSource =
+        updatesWithTimestamp.originalText === '' && updatesWithTimestamp.rawText === '';
+      delete firestorePayload.originalText;
+      delete firestorePayload.rawText;
+      delete firestorePayload.resultText;
+      delete firestorePayload.formattedText;
+      delete firestorePayload.originalWordCount;
+      delete firestorePayload.rawWordCount;
+      if (explicitClearRawSource) {
+        firestorePayload.originalText = '';
+        firestorePayload.rawText = '';
+        firestorePayload.originalWordCount = updatesWithTimestamp.originalWordCount ?? 0;
+        firestorePayload.rawWordCount = updatesWithTimestamp.rawWordCount ?? 0;
+      }
+    }
+
+    const meaningfulKeys = Object.keys(firestorePayload).filter(
+      (k) => k !== 'updatedAt' && firestorePayload[k as keyof typeof firestorePayload] !== undefined
+    );
+    if (meaningfulKeys.length === 0) {
+      return;
+    }
+
+    const now = Date.now();
+    const lastUpdate = lastFirestoreUpdate.current[id] || 0;
+    const isFrequentUpdate =
+      'processedChunks' in firestorePayload ||
+      'elapsedTime' in firestorePayload ||
+      'statusMsg' in firestorePayload ||
+      'originalWordCount' in firestorePayload ||
+      'rawWordCount' in firestorePayload;
+    const isCriticalUpdate =
+      'status' in firestorePayload ||
+      'folder' in firestorePayload ||
+      'isExpanded' in firestorePayload ||
+      'title' in firestorePayload;
+
+    if (isFrequentUpdate && !isCriticalUpdate && now - lastUpdate < 15000) {
+      return;
+    }
+
+    lastFirestoreUpdate.current[id] = now;
+
+    try {
+      await updateDoc(doc(db, 'transcriptions', id), sanitizeFirestorePayload(firestorePayload as Record<string, unknown>));
+    } catch (error: any) {
+      if (error?.code === 'failed-precondition' || error?.code === 'resource-exhausted' || error?.code === 'PERMISSION_DENIED') {
+        console.warn('Firestore unavailable for update, item updated locally:', error?.code);
+      } else {
+        try {
+          const item = historyRef.current.find(i => i.id === id);
+          if (item) {
+            await setDoc(
+              doc(db, 'transcriptions', id),
+              sanitizeFirestorePayload({ ...item, ...firestorePayload, uid: user.uid }),
+              { merge: true }
+            );
+          }
+        } catch (innerError: any) {
+          if (innerError?.code === 'failed-precondition' || innerError?.code === 'resource-exhausted' || innerError?.code === 'PERMISSION_DENIED') {
+            console.warn('Firestore unavailable, update saved locally:', innerError?.code);
+          } else {
+            console.error('Error updating item:', innerError);
           }
         }
       }
@@ -1759,7 +2137,7 @@ export default function App() {
     }
   };
   const handleReprocessText = async (id: string) => {
-    const item = history.find(i => i.id === id);
+    const item = historyRef.current.find(i => i.id === id);
     if (!item || !item.originalText) return;
 
     toast.info("מתחיל עיבוד מחדש מהטקסט...");
@@ -1781,16 +2159,26 @@ export default function App() {
     const abortController = new AbortController();
     abortControllers.current[id] = abortController;
 
+    // משתנים מקומיים לתפיסת הטקסט הסופי — מונעים race עם historyRef
+    let _localText = '';
+    let _localFormatted = '';
+    let _localWordCount = 0;
+
     try {
       await formatLesson(
         item.originalText,
         'text',
-        (text) => updateHistoryItem(id, {
-          resultText: text,
-          formattedText: text,
-          resultWordCount: countWords(text),
-          formattedWordCount: countWords(text),
-        }),
+        (text) => {
+          _localText = text;
+          _localFormatted = text;
+          _localWordCount = countWords(text);
+          updateHistoryItem(id, {
+            resultText: text,
+            formattedText: text,
+            resultWordCount: _localWordCount,
+            formattedWordCount: _localWordCount,
+          });
+        },
         (statusMsg) => updateHistoryItem(id, { statusMsg }),
         undefined,
         (total) => updateHistoryItem(id, { totalChunks: total }),
@@ -1805,8 +2193,7 @@ export default function App() {
         item.lessonSpeaker,
         item.lessonTopic
       );
-      const finalItemR = historyRef.current.find(i => i.id === id);
-      updateHistoryItem(id, { status: 'completed', statusMsg: null, resultText: finalItemR?.resultText ?? '', formattedText: finalItemR?.formattedText ?? '', resultWordCount: finalItemR?.resultWordCount ?? 0 });
+      updateHistoryItem(id, { status: 'completed', statusMsg: null, resultText: _localText, formattedText: _localFormatted, resultWordCount: _localWordCount });
     } catch (err: any) {
       if (err.name === 'AbortError' || err.message === 'AbortError') {
         updateHistoryItem(id, { status: 'error', error: 'העיבוד הופסק על ידי המשתמש', statusMsg: null });
@@ -1820,7 +2207,7 @@ export default function App() {
     }
   };
   const handleProcessItem = async (id: string, forceRestart: boolean = false) => {
-    const item = history.find(i => i.id === id);
+    const item = historyRef.current.find(i => i.id === id);
     if (!item) return;
 
     if (forceRestart) {
@@ -1844,6 +2231,17 @@ export default function App() {
     if (!content) return;
     const isRestarting = forceRestart || item.status === 'completed';
 
+    if (isRestarting) {
+      /** פלוש UI: לא למזג טקסט ישן מ-RAF/pending לפני איפוס שדות התצוגה */
+      flushProcessingUiRafForId(id);
+      delete processingUiPendingRef.current[id];
+      delete pendingFirestoreHeavyRef.current[id];
+    }
+
+    if (isRestarting && (item.inputType === 'file' || item.inputType === 'link')) {
+      extractionProgressClear(id);
+    }
+
     updateHistoryItem(id, {
       status: 'processing',
       statusMsg: isRestarting ? 'מתחיל עיבוד מחדש...' : (item.status === 'idle' ? 'מתחיל עיבוד...' : 'ממשיך עיבוד מהנקודה שהופסקה...'),
@@ -1855,8 +2253,16 @@ export default function App() {
         resultWordCount: 0,
         formattedWordCount: 0,
         elapsedTime: 0,
-        processedChunks: undefined
-   
+        processedChunks: undefined,
+        // קובץ/קישור: איפוס מיידי של מונה המקור והטקסט הגולמי — לא להשאיר את הנתון מהריצה הקודמת עד שיגיע פלט חדש משלב 1
+        ...(item.inputType === 'file' || item.inputType === 'link'
+          ? {
+              originalWordCount: 0,
+              rawWordCount: 0,
+              originalText: '',
+              rawText: '',
+            }
+          : {}),
        } : {})
     });
 
@@ -1866,16 +2272,26 @@ export default function App() {
     const abortController = new AbortController();
     abortControllers.current[id] = abortController;
 
+    // משתנים מקומיים לתפיסת הטקסט הסופי — מונעים race עם historyRef stale snapshot
+    let _localText = '';
+    let _localFormatted = '';
+    let _localWordCount = 0;
+
     try {
       await formatLesson(
         content,
         item.inputType,
-        (text) => updateHistoryItem(id, {
-          resultText: text,
-          formattedText: text,
-          resultWordCount: countWords(text),
-          formattedWordCount: countWords(text),
-        }),
+        (text) => {
+          _localText = text;
+          _localFormatted = text;
+          _localWordCount = countWords(text);
+          updateHistoryItem(id, {
+            resultText: text,
+            formattedText: text,
+            resultWordCount: _localWordCount,
+            formattedWordCount: _localWordCount,
+          });
+        },
         (statusMsg) => updateHistoryItem(id, { statusMsg }),
         (origText) => updateHistoryItem(id, { 
           originalWordCount: countWords(origText),
@@ -1895,8 +2311,7 @@ export default function App() {
  
         item.lessonTopic
       );
-      const finalItemP = historyRef.current.find(i => i.id === id);
-      updateHistoryItem(id, { status: 'completed', statusMsg: null, resultText: finalItemP?.resultText ?? '', formattedText: finalItemP?.formattedText ?? '', resultWordCount: finalItemP?.resultWordCount ?? 0 });
+      updateHistoryItem(id, { status: 'completed', statusMsg: null, resultText: _localText, formattedText: _localFormatted, resultWordCount: _localWordCount });
     } catch (err: any) {
       if (err.name === 'AbortError' || err.message === 'AbortError') {
         updateHistoryItem(id, { status: 'error', error: 'העיבוד הופסק על ידי המשתמש', statusMsg: null });
@@ -1909,8 +2324,78 @@ export default function App() {
       delete abortControllers.current[id];
     }
   };
-  const handleProcessAllIdle = async () => {
-    const idleItems = history.filter(item => item.status === 'idle');
+  // עדכון refs לגרסה האחרונה (מאפשר ל-runQueue לקרוא תמיד לגרסה עדכנית)
+  handleProcessItemRef.current = handleProcessItem;
+  handleReprocessTextRef.current = handleReprocessText;
+
+  // ─── לוגיקת תור sequential ────────────────────────────────────────────────
+
+  /** עדכון ref + state ביחד */
+  const updateWorkQueue = (updater: (prev: WorkQueueItem[]) => WorkQueueItem[]) => {
+    const next = updater(workQueueRef.current);
+    workQueueRef.current = next;
+    setWorkQueue(next);
+  };
+
+  /** runner: מריץ פריטים אחד-אחרי-השני ע"פ workQueueRef */
+  const runQueue = async () => {
+    if (isRunningQueueRef.current) return;
+    isRunningQueueRef.current = true;
+    try {
+      while (true) {
+        const nextItem = workQueueRef.current.find(q => q.status === 'waiting');
+        if (!nextItem) break;
+        const { id, mode, forceRestart } = nextItem;
+        updateWorkQueue(prev => prev.map(q => q.id === id ? { ...q, status: 'active' } : q));
+        try {
+          if (mode === 'full') {
+            await handleProcessItemRef.current(id, forceRestart);
+          } else {
+            await handleReprocessTextRef.current(id);
+          }
+          updateWorkQueue(prev => prev.map(q => q.id === id ? { ...q, status: 'done' } : q));
+        } catch {
+          updateWorkQueue(prev => prev.map(q => q.id === id ? { ...q, status: 'error' } : q));
+        }
+      }
+    } finally {
+      isRunningQueueRef.current = false;
+    }
+  };
+
+  /** הוספת פריטים לתור והפעלת ה-runner */
+  const addToQueue = (ids: string[], mode: QueueItemMode, forceRestart = true) => {
+    const newItems: WorkQueueItem[] = ids.map(id => {
+      const item = historyRef.current.find(i => i.id === id);
+      return { id, title: item?.title || id, mode, status: 'waiting', forceRestart };
+    });
+    const existingActive = new Set(
+      workQueueRef.current.filter(q => q.status === 'waiting' || q.status === 'active').map(q => q.id)
+    );
+    const appended = newItems.filter(ni => !existingActive.has(ni.id));
+    if (appended.length === 0) {
+      setTimeout(() => runQueue(), 0);
+      return;
+    }
+    updateWorkQueue(prev => [...prev, ...appended]);
+    setMainTab('queue');
+    setTimeout(() => runQueue(), 0);
+  };
+
+  /** הסרת פריט ממתין מהתור */
+  const removeFromQueue = (id: string) => {
+    updateWorkQueue(prev => prev.filter(q => !(q.id === id && q.status === 'waiting')));
+  };
+
+  /** ניקוי פריטים שסיימו */
+  const clearDoneFromQueue = () => {
+    updateWorkQueue(prev => prev.filter(q => q.status === 'waiting' || q.status === 'active'));
+  };
+
+  // ─────────────────────────────────────────────────────────────────────────
+
+  const handleProcessAllIdle = () => {
+    const idleItems = historyRef.current.filter(item => item.status === 'idle');
     const validItems = idleItems.filter(item => {
       if (item.inputType === 'file' && (!item.rawFile || !item.rawFile.name)) {
         return false;
@@ -1922,11 +2407,9 @@ export default function App() {
     }
 
     if (validItems.length > 0) {
-      toast.info(`מתחיל עיבוד של ${validItems.length} פריטים...`);
+      addToQueue(validItems.map(i => i.id), 'full', true);
+      toast.info(`${validItems.length} פריטים נוספו לתור...`);
     }
-
-    // Process them concurrently
-    await Promise.all(validItems.map(item => handleProcessItem(item.id)));
   };
   const handleFilesAdded = (files: File[]) => {
     if (!IS_LOCAL_SERVER) {
@@ -2113,19 +2596,23 @@ export default function App() {
       const itemsToDelete = selectedItems.size > 0 ?
       history.filter(i => selectedItems.has(i.id)) : filteredHistory;
       
-      if (user) {
-        const batch = writeBatch(db);
-        for (const item of itemsToDelete) {
+      if (user && itemsToDelete.length > 0) {
+        const ops = itemsToDelete.map(async (item) => {
           if (activeTab === 'פח אשפה') {
-            batch.delete(doc(db, "transcriptions", item.id));
+            await deleteDoc(doc(db, "transcriptions", item.id));
           } else {
-            batch.update(doc(db, "transcriptions", item.id), { folder: 'פח אשפה' });
+            await mergeTranscriptionToCloud(item, { folder: 'פח אשפה' });
           }
-        }
-        try {
-          await batch.commit();
-        } catch (error) {
-          handleFirestoreError(error, OperationType.WRITE, "bulk_operation");
+        });
+        const results = await Promise.allSettled(ops);
+        const cloudFailed = results.some((r) => r.status === 'rejected');
+        if (cloudFailed) {
+          results.forEach((r) => {
+            if (r.status === 'rejected') {
+              console.error('Firestore bulk_operation item failed:', r.reason);
+            }
+          });
+          toast.error('הענן דחה חלק מהפעולות; ההיסטוריה במכשיר זה עודכנה בכל זאת.');
         }
       }
 
@@ -2211,14 +2698,19 @@ export default function App() {
 
   const handleMoveSelected = async (folder: string) => {
     if (user) {
-      const batch = writeBatch(db);
-      for (const id of Array.from(selectedItems) as string[]) {
-        batch.update(doc(db, "transcriptions", id), { folder });
-      }
-      try {
-        await batch.commit();
-      } catch (error) {
-        handleFirestoreError(error, OperationType.WRITE, "bulk_move");
+      const ids = Array.from(selectedItems) as string[];
+      const results = await Promise.allSettled(
+        ids.map(async (id) => {
+          const item = historyRef.current.find((i) => i.id === id);
+          if (!item) return;
+          await mergeTranscriptionToCloud(item, { folder });
+        })
+      );
+      if (results.some((r) => r.status === 'rejected')) {
+        results.forEach((r) => {
+          if (r.status === 'rejected') console.error('Firestore bulk_move item failed:', r.reason);
+        });
+        toast.error('הענן דחה חלק מהעברות; ההיסטוריה במכשיר זה עודכנה בכל זאת.');
       }
     }
     
@@ -2229,14 +2721,19 @@ export default function App() {
 
   const handleRestoreSelected = async () => {
     if (user) {
-      const batch = writeBatch(db);
-      for (const id of Array.from(selectedItems) as string[]) {
-        batch.update(doc(db, "transcriptions", id), { folder: 'ראשי' });
-      }
-      try {
-        await batch.commit();
-      } catch (error) {
-        handleFirestoreError(error, OperationType.WRITE, "bulk_restore");
+      const ids = Array.from(selectedItems) as string[];
+      const results = await Promise.allSettled(
+        ids.map(async (id) => {
+          const item = historyRef.current.find((i) => i.id === id);
+          if (!item) return;
+          await mergeTranscriptionToCloud(item, { folder: 'ראשי' });
+        })
+      );
+      if (results.some((r) => r.status === 'rejected')) {
+        results.forEach((r) => {
+          if (r.status === 'rejected') console.error('Firestore bulk_restore item failed:', r.reason);
+        });
+        toast.error('הענן דחה חלק מהשחזורים; ההיסטוריה במכשיר זה עודכנה בכל זאת.');
       }
     }
 
@@ -2459,34 +2956,48 @@ if ('serviceWorker' in navigator) {
           </button>
         </header>
 
-        {/* Mobile Tabs */}
-        {history.length > 0 
-&& (
-          <div className="lg:hidden flex bg-sky-50 p-1 rounded-xl mb-4 shadow-inner" dir="rtl">
+        {/* Main nav: הוספה / רשימה / תור (מוצג כשיש היסטוריה או פריטים בתור) */}
+        {(history.length > 0 || workQueue.length > 0) && (
+          <div className="flex bg-sky-50 p-1 rounded-xl mb-4 shadow-inner gap-1" dir="rtl">
             <button
+              type="button"
               onClick={() => setMainTab('new')}
-              className={`flex-1 flex items-center justify-center gap-2 py-2.5 px-4 rounded-lg text-sm font-bold transition-all ${mainTab === 'new' ? 'bg-white text-blue-700 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}
+              className={`flex-1 flex items-center justify-center gap-1 sm:gap-2 py-2 sm:py-2.5 px-2 sm:px-4 rounded-lg text-xs sm:text-sm font-bold transition-all ${mainTab === 'new' ? 'bg-white text-blue-700 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}
             >
-               <FileText className="w-4 h-4" /> הוספת תמלול
+               <FileText className="w-4 h-4 shrink-0" /> <span className="truncate">הוספת תמלול</span>
             </button>
             <button
+              type="button"
               onClick={() => setMainTab('history')}
-              className={`flex-1 flex items-center justify-center gap-2 py-2.5 px-4 rounded-lg text-sm font-bold transition-all ${mainTab === 'history' ?
+              disabled={history.length === 0}
+              className={`flex-1 flex items-center justify-center gap-1 sm:gap-2 py-2 sm:py-2.5 px-2 sm:px-4 rounded-lg text-xs sm:text-sm font-bold transition-all ${mainTab === 'history' ?
+'bg-white text-blue-700 shadow-sm' : 'text-slate-500 hover:text-slate-700'} ${history.length === 0 ? 'opacity-40 pointer-events-none' : ''}`}
+            >
+              <History className="w-4 h-4 shrink-0" /> <span className="truncate">התמלולים שלי</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setMainTab('queue')}
+              className={`flex-1 flex items-center justify-center gap-1 sm:gap-2 py-2 sm:py-2.5 px-2 sm:px-4 rounded-lg text-xs sm:text-sm font-bold transition-all ${mainTab === 'queue' ?
 'bg-white text-blue-700 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}
             >
-              <History className="w-4 h-4" /> התמלולים שלי
+              <ListOrdered className="w-4 h-4 shrink-0" />
+              <span className="truncate">ממתינים בתור</span>
+              <span className={`text-[10px] sm:text-xs min-w-[1.25rem] px-1.5 py-0.5 rounded-full font-bold shrink-0 ${mainTab === 'queue' ? 'bg-blue-200 text-blue-900' : 'bg-sky-100 text-slate-600'}`}>
+                {workQueue.length}
+              </span>
             </button>
           </div>
         )}
 
         <div 
-          className={`flex flex-col ${history.length > 0 ?
+          className={`flex flex-col ${(history.length > 0 || workQueue.length > 0) ?
 'lg:flex-row' : ''} gap-4 lg:gap-0 items-start relative`}
           style={{ '--right-pane-width': `${rightPaneWidth}%` } as React.CSSProperties}
         >
           {/* Right Side (Input) */}
-          <div className={`${history.length > 0 ?
-'w-full lg:w-[var(--right-pane-width)] lg:sticky lg:top-8 lg:pl-4' : 'max-w-5xl mx-auto w-full'} space-y-2 md:space-y-8 shrink-0 ${history.length > 0 && mainTab === 'history' ?
+          <div className={`${(history.length > 0 || workQueue.length > 0) ?
+'w-full lg:w-[var(--right-pane-width)] lg:sticky lg:top-8 lg:pl-4' : 'max-w-5xl mx-auto w-full'} space-y-2 md:space-y-8 shrink-0 ${(history.length > 0 || workQueue.length > 0) && (mainTab === 'history' || mainTab === 'queue') ?
 'hidden lg:block' : ''}`}>
             {!hasApiKey && (
           <div className="bg-amber-50 border border-amber-200 p-3 md:p-4 rounded-xl flex flex-col sm:flex-row items-center justify-between gap-2 md:gap-4 shadow-sm" dir="rtl">
@@ -2618,7 +3129,7 @@ setIsWizardOpen(true); }}
         </div>
 
         {/* Resizer */}
-        {history.length > 0 && (
+        {(history.length > 0 || workQueue.length > 0) && (
           <div 
              className="hidden lg:flex w-4 cursor-col-resize items-center justify-center shrink-0 z-10 hover:bg-slate-100/50 transition-colors rounded-full mx-1 self-stretch"
             onMouseDown={startResizing}
@@ -2627,10 +3138,20 @@ setIsWizardOpen(true); }}
           </div>
         )}
 
-        {/* Left Side (History) */}
-         {history.length > 0 && (
+        {/* Left Side (History / תור) */}
+         {((mainTab === 'history' && history.length > 0) || mainTab === 'queue') && (
           <div className={`flex-1 min-w-0 w-full lg:pr-4 ${mainTab === 'new' ?
 'hidden lg:block' : ''}`}>
+            {mainTab === 'queue' ? (
+              <div className="w-full max-w-3xl mx-auto py-2 md:py-4 px-1 md:px-2 min-h-[40vh]">
+                <QueuePanel
+                  variant="page"
+                  items={workQueue}
+                  onRemove={removeFromQueue}
+                  onClearDone={clearDoneFromQueue}
+                />
+              </div>
+            ) : (
             <div className="flex flex-col md:flex-row gap-2 md:gap-6" dir="rtl">
             {/* Mobile: folder dropdown button */}
             <div className="md:hidden relative mb-1" dir="rtl">
@@ -3014,10 +3535,20 @@ setNewTabName(""); }} className="text-xs text-slate-500 hover:text-slate-700">ב
                   onDelete={() => handleDelete(item.id)}
                   onRestore={() => handleRestore(item.id)}
                    onToggle={() => toggleExpand(item.id)}
-                  onRetry={() => handleProcessItem(item.id)}
+                  onRetry={() => addToQueue([item.id], 'full', false)}
                   onContinue={() => handleContinue(item.id)}
-                  onRestart={() => handleProcessItem(item.id, true)}
-                  onReprocessText={() => handleReprocessText(item.id)}
+                  onRestart={() => {
+                    if (item.originalText) {
+                      setPendingQueueIds([item.id]);
+                      setShowProcessModeDialog(true);
+                    } else {
+                      addToQueue([item.id], 'full', true);
+                    }
+                  }}
+                  onReprocessText={() => {
+                    setPendingQueueIds([item.id]);
+                    setShowProcessModeDialog(true);
+                  }}
                    onEdit={(text) => updateHistoryItem(item.id, { 
                     resultText: text, 
                     formattedText: text,
@@ -3052,6 +3583,7 @@ setShowShareModal(true); }}
             </motion.div>
             </div>
           </div>
+            )}
           </div>
         )}
         </div>
@@ -3445,6 +3977,17 @@ setWizardStep(1); }}
           <div className="pointer-events-auto bg-slate-800 text-white rounded-2xl shadow-2xl px-3 py-2 flex items-center gap-2 flex-wrap justify-center max-w-sm w-full border border-slate-700">
             <span className="text-xs font-bold text-slate-300">☑️ {selectedItems.size} נבחרו</span>
             <div className="w-px h-4 bg-slate-600" />
+            {/* כפתור "עבד נבחרים" — פותח dialog לבחירת מצב */}
+            <button
+              onClick={() => {
+                const ids = Array.from(selectedItems) as string[];
+                setPendingQueueIds(ids);
+                setShowProcessModeDialog(true);
+              }}
+              className="flex items-center gap-1 text-xs font-medium bg-emerald-600 hover:bg-emerald-500 px-2.5 py-1.5 rounded-lg transition-colors"
+            >
+              <Play size={12} /> עבד נבחרים
+            </button>
             <div className="relative">
               <button
                 className="flex items-center gap-1 text-xs font-medium bg-blue-600 hover:bg-blue-500 px-2.5 py-1.5 rounded-lg transition-colors"
@@ -3475,6 +4018,16 @@ setWizardStep(1); }}
               <Share2 size={12} /> שתף
             </button>
             <button
+              type="button"
+              onClick={() => void handleClearAll()}
+              className={`flex items-center gap-1 text-xs font-medium px-2.5 py-1.5 rounded-lg transition-colors ${
+                showClearConfirm ? 'bg-red-500 text-white ring-2 ring-red-300' : 'bg-red-900/80 hover:bg-red-800 text-red-100'
+              }`}
+              title={showClearConfirm ? 'לחץ שוב לאישור מחיקה' : 'מחק את הפריטים הנבחרים'}
+            >
+              <Trash2 size={12} /> {showClearConfirm ? 'אשר מחיקה' : 'מחק'}
+            </button>
+            <button
               onClick={() => setSelectedItems(new Set())}
               className="flex items-center gap-1 text-xs text-slate-400 hover:text-white px-2 py-1.5 rounded-lg transition-colors"
             >
@@ -3483,6 +4036,38 @@ setWizardStep(1); }}
           </div>
         </div>
       )}
+
+      {/* Dialog בחירת מצב עיבוד */}
+      <ProcessModeDialog
+        isOpen={showProcessModeDialog}
+        title={
+          pendingQueueIds.length === 1
+            ? (historyRef.current.find(i => i.id === pendingQueueIds[0])?.title ?? '')
+            : ''
+        }
+        count={pendingQueueIds.length > 1 ? pendingQueueIds.length : undefined}
+        hasRawText={pendingQueueIds.some(id => {
+          const item = historyRef.current.find(i => i.id === id);
+          return !!(item?.originalText);
+        })}
+        onSelectFull={() => {
+          addToQueue(pendingQueueIds, 'full', true);
+          setShowProcessModeDialog(false);
+          setPendingQueueIds([]);
+          setSelectedItems(new Set());
+        }}
+        onSelectFormatOnly={() => {
+          addToQueue(pendingQueueIds, 'format-only', false);
+          setShowProcessModeDialog(false);
+          setPendingQueueIds([]);
+          setSelectedItems(new Set());
+        }}
+        onCancel={() => {
+          setShowProcessModeDialog(false);
+          setPendingQueueIds([]);
+        }}
+      />
+
       <DebugLogModal
         isOpen={showDebugModal}
         onClose={() => setShowDebugModal(false)}
@@ -3500,38 +4085,55 @@ setWizardStep(1); }}
   );
 }
 
-const HistoryCard: React.FC<{ 
-  item: TranscriptionItem, 
-  onDelete: () => void, 
-  onRestore: () => void,
-  onToggle: () => void, 
-  onRetry: () => void, 
-  onContinue: () => void,
-  onRestart: () => void, 
-  onReprocessText: () => void,
-  onEdit: (text: string) => void, 
-  onEditTitle: (title: string) => void, 
-  onUpdateSpeakerNames: (names: string[]) => void,
-  onUpdateCustomPrompt: (prompt: string) => void,
-  onUpdateLessonSpeaker: (speaker: string) => void,
-  onUpdateLessonTopic: (topic: string) => void,
-  onUpdateTranscriptionType: (type: 'lesson' | 'conversation' | 'song' | 'story' | 'custom') => void,
-  onFileUpload: (file: File) => void,
-  onAbort: () => void,
-  onShare: () => void,
-  formatTime: (s: number) => string,
-  draggable?: boolean,
-  onDragStart?: (e: React.DragEvent) => void,
-  onDragOver?: (e: React.DragEvent) => void,
-  onDragEnd?: () => void,
-  isDragging?: boolean,
-  isSelected?: boolean,
-  onToggleSelect?: () => void,
-  activeMenuId: string | null,
-  setActiveMenuId: (id: string | null) => void,
-  allFolders?: string[],
-  onCopyToFolder?: (targetFolder: string) => void
-}> = ({ item, onDelete, onRestore, onToggle, onRetry, onContinue, onRestart, onReprocessText, onEdit, onEditTitle, onUpdateSpeakerNames, onUpdateCustomPrompt, onUpdateLessonSpeaker, onUpdateLessonTopic, onUpdateTranscriptionType, onFileUpload, onAbort, onShare, formatTime, draggable, onDragStart, onDragOver, onDragEnd, isDragging, isSelected, onToggleSelect, activeMenuId, setActiveMenuId, allFolders = [], onCopyToFolder }) => {
+type HistoryCardProps = {
+  item: TranscriptionItem;
+  onDelete: () => void;
+  onRestore: () => void;
+  onToggle: () => void;
+  onRetry: () => void;
+  onContinue: () => void;
+  onRestart: () => void;
+  onReprocessText: () => void;
+  onEdit: (text: string) => void;
+  onEditTitle: (title: string) => void;
+  onUpdateSpeakerNames: (names: string[]) => void;
+  onUpdateCustomPrompt: (prompt: string) => void;
+  onUpdateLessonSpeaker: (speaker: string) => void;
+  onUpdateLessonTopic: (topic: string) => void;
+  onUpdateTranscriptionType: (type: 'lesson' | 'conversation' | 'song' | 'story' | 'custom') => void;
+  onFileUpload: (file: File) => void;
+  onAbort: () => void;
+  onShare: () => void;
+  formatTime: (s: number) => string;
+  draggable?: boolean;
+  onDragStart?: (e: React.DragEvent) => void;
+  onDragOver?: (e: React.DragEvent) => void;
+  onDragEnd?: () => void;
+  isDragging?: boolean;
+  isSelected?: boolean;
+  onToggleSelect?: () => void;
+  activeMenuId: string | null;
+  setActiveMenuId: (id: string | null) => void;
+  allFolders?: string[];
+  onCopyToFolder?: (targetFolder: string) => void;
+};
+
+function historyCardPropsAreEqual(prev: Readonly<HistoryCardProps>, next: Readonly<HistoryCardProps>): boolean {
+  if (prev.item !== next.item) return false;
+  if (prev.isDragging !== next.isDragging) return false;
+  if (prev.isSelected !== next.isSelected) return false;
+  if (prev.draggable !== next.draggable) return false;
+  if (prev.activeMenuId !== next.activeMenuId) return false;
+  const pa = prev.allFolders ?? [];
+  const na = next.allFolders ?? [];
+  if (pa.length !== na.length) return false;
+  for (let i = 0; i < pa.length; i++) {
+    if (pa[i] !== na[i]) return false;
+  }
+  return true;
+}
+
+const HistoryCardInner: React.FC<HistoryCardProps> = ({ item, onDelete, onRestore, onToggle, onRetry, onContinue, onRestart, onReprocessText, onEdit, onEditTitle, onUpdateSpeakerNames, onUpdateCustomPrompt, onUpdateLessonSpeaker, onUpdateLessonTopic, onUpdateTranscriptionType, onFileUpload, onAbort, onShare, formatTime, draggable, onDragStart, onDragOver, onDragEnd, isDragging, isSelected, onToggleSelect, activeMenuId, setActiveMenuId, allFolders = [], onCopyToFolder }) => {
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [isSplitView, setIsSplitView] = useState(false);
   const [copiedOriginal, setCopiedOriginal] = useState(false);
@@ -3631,6 +4233,8 @@ const HistoryCard: React.FC<{
   (item.inputType === 'text' ? item.rawContent : '');
 
   const isMissingFile = item.inputType === 'file' && (!item.rawFile || !item.rawFile.name);
+  /** בזמן עיבוד — ביטול אנימציית גובה/layout כדי להפחית עומס על הדפדפן */
+  const isProcessingCard = item.status === 'processing';
   const getInputTypeBadge = () => {
     if (item.inputType === 'text') {
       return <span className="text-[10px] px-2 py-0.5 rounded-full bg-purple-100 text-purple-800 font-medium whitespace-nowrap">טקסט מודבק</span>;
@@ -4027,14 +4631,22 @@ item.elapsedTime > 0) && (
                 </div>
               ) : null;
             })()}
-            <div className="flex items-center gap-1 md:gap-1.5">
-              <div className="flex items-center gap-0.5 md:gap-1 text-blue-600 bg-blue-50 px-1 md:px-1.5 py-0.5 rounded md:rounded-md min-w-0 overflow-hidden">
-                <Loader2 size={10} className="md:w-3 md:h-3 animate-spin shrink-0" />
-                <span className="text-[8px] md:text-[10px] font-medium truncate">{item.statusMsg || 'מעבד...'}</span>
-              </div>
+            <div className="flex w-full min-w-0 items-center gap-1 md:gap-1.5">
+              {item.inputType === 'file' ? (
+                <ExtractionProgress
+                  variant="inline"
+                  itemId={item.id}
+                  seedWordCount={item.rawWordCount ?? item.originalWordCount ?? 0}
+                />
+              ) : (
+                <div className="flex min-w-0 flex-1 items-center gap-0.5 overflow-hidden rounded md:rounded-md bg-blue-50 px-1 py-0.5 text-blue-600 md:px-1.5 md:gap-1">
+                  <Loader2 size={10} className="shrink-0 animate-spin md:h-3 md:w-3" />
+                  <span className="truncate text-[8px] font-medium md:text-[10px]">{item.statusMsg || 'מעבד...'}</span>
+                </div>
+              )}
               <button
                 onClick={(e) => { e.stopPropagation(); onAbort(); }}
-                className="text-[8px] md:text-[10px] font-medium text-red-600 bg-red-50 hover:bg-red-100 px-1 md:px-1.5 py-0.5 rounded md:rounded-md transition-colors border border-red-100 shrink-0"
+                className="shrink-0 rounded border border-red-100 bg-red-50 px-1 py-0.5 text-[8px] font-medium text-red-600 transition-colors hover:bg-red-100 md:px-1.5 md:text-[10px]"
                 title="עצור עיבוד"
               >עצור עיבוד</button>
             </div>
@@ -4074,10 +4686,19 @@ item.elapsedTime > 0) && (
       <AnimatePresence>
         {item.isExpanded && (
           <motion.div 
-            initial={{ height: 0, opacity: 0 }}
-             animate={{ height: "auto", opacity: 1 }}
-            exit={{ height: 0, opacity: 0 }}
-            transition={{ duration: 0.3, ease: "easeInOut" }}
+            layout={isProcessingCard ? false : undefined}
+            initial={isProcessingCard ? false : { height: 0, opacity: 0 }}
+            animate={{ height: 'auto', opacity: 1 }}
+            exit={
+              isProcessingCard
+                ? { height: 0, opacity: 0, transition: { duration: 0 } }
+                : { height: 0, opacity: 0 }
+            }
+            transition={
+              isProcessingCard
+                ? { duration: 0, ease: 'linear' }
+                : { duration: 0.3, ease: 'easeInOut' }
+            }
             className="overflow-hidden"
           >
             <div className="p-2 md:p-4 bg-slate-50/50 space-y-2 md:space-y-4">
@@ -4359,10 +4980,18 @@ renderHighlightedText(originalText, highlightText) : "טוען טקסט מקור
                     item.resultText
                   ) : item.status === 'processing' ?
 (
-                    <div className="flex flex-col items-center justify-center h-full text-slate-400 gap-2 md:gap-3 py-8 md:py-12">
-                      <Loader2 className="animate-spin text-blue-500 w-6 h-6 md:w-8 md:h-8" />
-                      <p className="text-xs md:text-base">{item.statusMsg || "מעבד נתונים..."}</p>
-                     </div>
+                    item.inputType === 'file' ? (
+                      <ExtractionProgress
+                        variant="hero"
+                        itemId={item.id}
+                        seedWordCount={item.rawWordCount ?? item.originalWordCount ?? 0}
+                      />
+                    ) : (
+                      <div className="flex h-full flex-col items-center justify-center gap-2 py-8 text-slate-400 md:gap-3 md:py-12">
+                        <Loader2 className="h-6 w-6 animate-spin text-blue-500 md:h-8 md:w-8" />
+                        <p className="text-xs md:text-base">{item.statusMsg || 'מעבד נתונים...'}</p>
+                      </div>
+                    )
                   ) : (
                     <div className="text-slate-400 text-center py-8 md:py-12 text-xs md:text-base">אין תוכן להצגה</div>
                   )}
@@ -4376,4 +5005,6 @@ renderHighlightedText(originalText, highlightText) : "טוען טקסט מקור
       </AnimatePresence>
     </div>
   );
-}
+};
+
+const HistoryCard = React.memo(HistoryCardInner, historyCardPropsAreEqual);

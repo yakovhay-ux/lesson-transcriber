@@ -114,10 +114,74 @@ const RAW_SEGMENT_OVERLAP_SEC = 12;
 const RAW_MAX_OUTPUT_TOKENS = 16384;
 const RAW_SEGMENT_MODEL = "gemini-2.5-pro";
 const RAW_SEGMENT_CONCURRENCY = 2;
-const RAW_SEGMENT_RETRY_MODELS = ["gemini-2.5-pro", "gemini-2.0-flash", "gemini-1.5-pro-002"];
+const RAW_SEGMENT_RETRY_MODELS = ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite"];
 const RAW_SEGMENT_MAX_VALIDATION_ATTEMPTS = 2;
 const RAW_SEGMENT_RECOVERY_MIN_DURATION_SEC = 120;
 const RAW_SEGMENT_RECOVERY_OVERLAP_SEC = 8;
+/** Reject raw segments above this WPM — catches model loops / runaway output (e.g. thousands of words in a 2‑min window). */
+const RAW_SEGMENT_MAX_WPM_CEILING = 280;
+/** Phase 2: reject formatted output longer than this ratio × source words (prevents runaway “padding” passes). */
+const FORMAT_CHUNK_MAX_WORD_RATIO = 1.2;
+
+/** Phase 1 merge: if a long prefix of the new segment fuzzy-matches a block inside the recent transcript tail, strip it (model repeated earlier lecture). */
+const RAW_MERGE_DEDUP_PREFIX_SEARCH_TAIL_WORDS = 2400;
+const RAW_MERGE_DEDUP_MIN_INCOMING_WORDS = 36;
+const RAW_MERGE_DEDUP_MIN_MATCH_LEN = 42;
+const RAW_MERGE_DEDUP_WORD_MATCH_RATIO = 0.7;
+const RAW_MERGE_DEDUP_COVER_INCOMING_RATIO = 0.78;
+const RAW_MERGE_DEDUP_INDEX_STRIDE = 3;
+const RAW_MERGE_DEDUP_MAX_RECURSE = 2;
+
+/** Phase 1: after enough steady speech, stop scheduling new windows on sharp WPM drop or runaway repetition (saves API + tail garbage). */
+const RAW_EARLY_STOP_MIN_INDEX = 3;
+/** ממוצע WPM על כמה מקטעים אחרונים לפני הנוכחי — חלון רחב יותר מפחית רגישות לנפילה נקודתית. */
+const RAW_EARLY_STOP_PRIOR_SEGMENTS = 4;
+const RAW_EARLY_STOP_AVG_WPM_FLOOR = 120;
+const RAW_EARLY_STOP_WPM_ABS = 108;
+const RAW_EARLY_STOP_WPM_RATIO_OF_AVG = 0.52;
+const RAW_EARLY_STOP_MIN_WORDS = 42;
+const RAW_RUNAWAY_REPETITION_MIN_WORDS = 55;
+const RAW_RUNAWAY_REPETITION_MAX_TOKEN_RATIO = 0.17;
+/** בדיקת חזרתיות גלובלית: רק זנב המילים האחרונות של הפריפיקס — חוסך סריקה על כל ההרצאה */
+const RAW_GLOBAL_REPETITION_PREFIX_TAIL_WORDS = 500;
+/** דילוג על מקטע בחזרתיות: עצירה מלאה רק אחרי כמה דילוגים רצופים (מיושר לריכוך anti-hall). */
+const RAW_REGURGITATION_MAX_CONSECUTIVE_SKIPS = 6;
+/** מינימום מקטעים לפני בדיקת שיעור כשלים (יחד עם failedSegments) */
+const RAW_REGURGITATION_MIN_SEGMENTS_FOR_FAIL_RATE = 10;
+/** אם שיעור המקטעים שנכשלו (כולל חזרתיות) ≥ סף זה — עצירת בטיחות */
+const RAW_REGURGITATION_MAX_FAIL_RATE = 0.4;
+
+// ─── Anti-hallucination (structural recycling detection) ───────────────────
+/** אורך ה-n-gram לזיהוי העתקה מבנית מהיסטוריה (32 מילה רצופה — נדיר להתרחש בטבע) */
+const ANTI_HALLUCINATION_NGRAM_SIZE = 32;
+/** 2+ התאמות n-gram ארוכות → הגדרת הזיה; 1 התאמה → חשוד (לוג בלבד) */
+const ANTI_HALLUCINATION_REJECT_NGRAM_COUNT = 2;
+/** אם לאחר חיתוך נשארות פחות מ-N מילים — דחייה מלאה של המקטע */
+const ANTI_HALLUCINATION_MIN_WORDS_AFTER_TRIM = 30;
+/**
+ * מקטע ארוך עם התאמת n-gram יחידה (חשוד) — מחמירים: חיתוך לפני הבלוק החוזר או דחייה מלאה,
+ * במקום להשאיר את כל המקטע (C3).
+ */
+const ANTI_HALLUCINATION_SUSPECT_SINGLE_MATCH_MIN_WORDS = 72;
+/**
+ * כמה דחיות anti-hallucination רצופות נחשבות לסיום שיעור —
+ * מקטעים כאלה לא יישלחו ל-Recovery אלא יסומנו כ-lessonEnd.
+ */
+const RAW_ANTI_HALLUCINATION_MAX_CONSECUTIVE_REJECTS = 6;
+/**
+ * WPM מעל סף זה — לא מסווגים מקטע כהזיה מלאה בגלל structural n-gram (דיבור צפוף = אמיתי, גם בסיכומים).
+ */
+const ANTI_HALL_FULL_REJECT_WPM_GUARD_FLOOR = 120;
+/**
+ * עצירת Phase 1 בגלל דחיות anti-hall רצופות — רק אחרי שרוב המקטעים עובדו (מניעת קטיעה באמצע שיעור).
+ */
+const RAW_ANTI_HALL_EARLY_STOP_MIN_PROGRESS_FRACTION = 0.88;
+/** כמה מקטעים ברצף חייבים לעמוד בתנאי צניחת WPM לפני עצירת Phase 1 (אישור כפול). */
+const RAW_EARLY_STOP_WPM_CONSECUTIVE_REQUIRED = 2;
+
+/** רק מופע של ביטוי סיום באזור סוף הטקסט (לפי תווים) — מונע חיתוך שגוי באמצע שיעור */
+const RAW_LESSON_END_TAIL_CHAR_FRACTION = 0.15;
+const RAW_LESSON_END_PHRASE = 'לתועלת';
 
 interface MediaSegmentWindow {
   segmentIndex: number;
@@ -143,6 +207,7 @@ interface RawSegmentResult {
   rawText: string;
   wordCount: number;
   wordsPerMinute: number;
+  isUnstable?: boolean;
 }
 
 const countTranscriptWords = (text: string) => {
@@ -158,33 +223,131 @@ const getChunkWarningThreshold = (window: MediaSegmentWindow) => Math.max(60, Ma
 
 const getChunkRetryThreshold = (window: MediaSegmentWindow) => Math.max(40, Math.floor((window.durationSec / 60) * 80));
 
-const appendRawText = (existingText: string, incomingText: string) => {
-  const existing = normalizeTranscriptWhitespace(existingText);
-  const incoming = normalizeTranscriptWhitespace(incomingText);
+const getChunkMaxWordCeiling = (window: MediaSegmentWindow) =>
+  Math.max(100, Math.ceil((window.durationSec / 60) * RAW_SEGMENT_MAX_WPM_CEILING));
 
-  if (!existing) return incoming;
-  if (!incoming) return existing;
+/** True when a single token dominates the output (model stuck repeating one word). */
+const isRunawayRepetitiveOutput = (text: string): boolean => {
+  const words = text.trim().split(/\s+/u).filter(Boolean);
+  if (words.length < 100) {
+    return false;
+  }
+  const freq = new Map<string, number>();
+  for (const w of words) {
+    freq.set(w, (freq.get(w) ?? 0) + 1);
+  }
+  let maxCount = 0;
+  for (const c of freq.values()) {
+    if (c > maxCount) maxCount = c;
+  }
+  return maxCount / words.length > 0.2;
+};
 
-  const existingWords = existing.split(' ');
-  const incomingWords = incoming.split(' ');
-  // The model sometimes re-transcribes up to ~60 seconds of prior audio,
-  // producing overlaps of 100-200 words at 200 WPM. We scan up to 200 words
-  // back to catch these long duplications. Requiring 7 consecutive matching
-  // words prevents accidental false-positive deduplication.
-  const maxOverlap = Math.min(200, existingWords.length, incomingWords.length);
-  const minOverlap = 7;
+// ─── Client raw merge (appendRawText) — aligned with functions/src/tasks/mergeRawTranscript.ts ───
+const APPEND_RAW_MIN_OVERLAP_WORDS = 5;
+const APPEND_RAW_MAX_OVERLAP_SEARCH_WORDS = 500;
+const APPEND_RAW_FUZZY_MATCH_THRESHOLD = 0.55;
+const APPEND_RAW_SLIDING_PREFIX_MAX_WORDS = 150;
+/** Legacy exact tail match: min consecutive identical words when fuzzy finds nothing. */
+const APPEND_RAW_EXACT_MIN_OVERLAP = 7;
+const APPEND_RAW_EXACT_MAX_SCAN = 200;
 
-  // Build candidate overlap sizes by finding positions in existingWords[-maxOverlap:]
-  // where existingWords[i] matches incomingWords[0], then verify the full window.
-  // This avoids the O(n²) worst case of the naive descending scan.
-  const firstIncoming = incomingWords[0];
-  const candidates: number[] = [];
-  for (let i = existingWords.length - maxOverlap; i < existingWords.length - minOverlap + 1; i++) {
-    if (existingWords[i] === firstIncoming) {
-      candidates.push(existingWords.length - i); // overlap size
+const normalizeWordForFuzzyAppend = (word: string): string =>
+  word
+    .replace(/[\u05B0-\u05C7]/gu, '')
+    .replace(/[.,;:!?"״"''()\[\]{}*–—\-«»]/gu, '')
+    .toLowerCase();
+
+const splitTranscriptWords = (text: string): string[] => {
+  const normalized = normalizeTranscriptWhitespace(text);
+  return normalized ? normalized.split(' ') : [];
+};
+
+/**
+ * How many leading words to drop from `incomingText` so it continues after `existingText`
+ * without duplicating overlap. Mirrors server findFuzzyOverlapWordCount (sliding prefix +
+ * fuzzy word match on tail(previous) vs head(incoming)).
+ */
+const findFuzzyLeadingOverlapWordCount = (existingText: string, incomingText: string, isUnstable: boolean = false): number => {
+  const previousWords = splitTranscriptWords(existingText);
+  const nextWords = splitTranscriptWords(incomingText);
+
+  if (previousWords.length < APPEND_RAW_MIN_OVERLAP_WORDS || nextWords.length < APPEND_RAW_MIN_OVERLAP_WORDS) {
+    return 0;
+  }
+
+  const fuzzyThreshold = isUnstable ? 0.35 : APPEND_RAW_FUZZY_MATCH_THRESHOLD;
+  const slidingPrefixMaxWords = isUnstable ? 250 : APPEND_RAW_SLIDING_PREFIX_MAX_WORDS;
+  const maxOverlapSearchWords = isUnstable ? 600 : APPEND_RAW_MAX_OVERLAP_SEARCH_WORDS;
+
+  const maxStartOffset = Math.min(
+    slidingPrefixMaxWords,
+    nextWords.length - APPEND_RAW_MIN_OVERLAP_WORDS
+  );
+
+  let bestWordCount = 0;
+  let bestStartOffset = 0;
+
+  for (let startOffset = 0; startOffset <= maxStartOffset; startOffset += 1) {
+    const nextAvailable = nextWords.length - startOffset;
+    const maxComparableWords = Math.min(
+      maxOverlapSearchWords,
+      previousWords.length,
+      nextAvailable
+    );
+
+    for (let wordCount = maxComparableWords; wordCount >= APPEND_RAW_MIN_OVERLAP_WORDS; wordCount -= 1) {
+      let matchCount = 0;
+
+      for (let index = 0; index < wordCount; index += 1) {
+        const prevWord = normalizeWordForFuzzyAppend(previousWords[previousWords.length - wordCount + index]);
+        const nextWord = normalizeWordForFuzzyAppend(nextWords[startOffset + index]);
+        if (prevWord.length > 0 && prevWord === nextWord) {
+          matchCount += 1;
+        }
+      }
+
+      if (matchCount / wordCount >= fuzzyThreshold) {
+        if (
+          wordCount > bestWordCount ||
+          (wordCount === bestWordCount && startOffset < bestStartOffset)
+        ) {
+          bestWordCount = wordCount;
+          bestStartOffset = startOffset;
+        }
+        break;
+      }
     }
   }
-  // Check from largest to smallest
+
+  if (bestWordCount === 0) {
+    return 0;
+  }
+
+  return bestStartOffset + bestWordCount;
+};
+
+/** Exact-character tail/head alignment fallback (same idea as pre-fuzzy appendRawText). */
+const findExactLeadingOverlapWordCount = (existingText: string, incomingText: string): number => {
+  const existingWords = splitTranscriptWords(existingText);
+  const incomingWords = splitTranscriptWords(incomingText);
+  const maxOverlap = Math.min(
+    APPEND_RAW_EXACT_MAX_SCAN,
+    existingWords.length,
+    incomingWords.length
+  );
+  const minOverlap = APPEND_RAW_EXACT_MIN_OVERLAP;
+  if (maxOverlap < minOverlap) {
+    return 0;
+  }
+
+  const firstIncoming = incomingWords[0];
+  const candidates: number[] = [];
+  for (let i = existingWords.length - maxOverlap; i < existingWords.length - minOverlap + 1; i += 1) {
+    if (i >= 0 && existingWords[i] === firstIncoming) {
+      candidates.push(existingWords.length - i);
+    }
+  }
   candidates.sort((a, b) => b - a);
 
   for (const overlap of candidates) {
@@ -196,12 +359,244 @@ const appendRawText = (existingText: string, incomingText: string) => {
       }
     }
     if (matches) {
-      const remainder = incomingWords.slice(overlap).join(' ');
-      return remainder ? `${existing} ${remainder}` : existing;
+      return overlap;
     }
+  }
+  return 0;
+};
+
+const appendRawText = (existingText: string, incomingText: string, isUnstable: boolean = false) => {
+  const existing = normalizeTranscriptWhitespace(existingText);
+  const incoming = normalizeTranscriptWhitespace(incomingText);
+
+  if (!existing) return incoming;
+  if (!incoming) return existing;
+
+  const incomingWords = splitTranscriptWords(incoming);
+
+  const fuzzyStrip = findFuzzyLeadingOverlapWordCount(existing, incoming, isUnstable);
+  if (fuzzyStrip >= APPEND_RAW_MIN_OVERLAP_WORDS) {
+    const remainder = incomingWords.slice(fuzzyStrip).join(' ');
+    return remainder ? `${existing} ${remainder}` : existing;
+  }
+
+  const exactStrip = findExactLeadingOverlapWordCount(existing, incoming);
+  if (exactStrip >= APPEND_RAW_EXACT_MIN_OVERLAP) {
+    const remainder = incomingWords.slice(exactStrip).join(' ');
+    return remainder ? `${existing} ${remainder}` : existing;
   }
 
   return `${existing} ${incoming}`;
+};
+
+/** Phase 1: one token dominates (shorter chunks than Phase 2 bar). */
+const isRunawayRepetitiveRawSegment = (text: string): boolean => {
+  const words = text.trim().split(/\s+/u).filter(Boolean);
+  if (words.length < RAW_RUNAWAY_REPETITION_MIN_WORDS) {
+    return false;
+  }
+  const freq = new Map<string, number>();
+  for (const w of words) {
+    freq.set(w, (freq.get(w) ?? 0) + 1);
+  }
+  let maxCount = 0;
+  for (const c of freq.values()) {
+    if (c > maxCount) maxCount = c;
+  }
+  return maxCount / words.length > RAW_RUNAWAY_REPETITION_MAX_TOKEN_RATIO;
+};
+
+/**
+ * Phase 1 Global Repetition Check:
+ * Checks if a significant portion of the incoming chunk consists of phrases (n-grams)
+ * that already appeared in the **recent tail** of the previously transcribed text (sliding window).
+ * Catches typical "recycle recent audio / overlap" hallucinations without scanning the full lecture each time.
+ */
+const hasGlobalRepetition = (prefixText: string, incomingText: string): boolean => {
+  const incomingNorm = normalizeTranscriptWhitespace(incomingText);
+  if (!incomingNorm) return false;
+  
+  const incomingWords = splitTranscriptWords(incomingNorm);
+  if (incomingWords.length < 30) return false;
+
+  const prefixNorm = normalizeTranscriptWhitespace(prefixText);
+  const prefixWords = splitTranscriptWords(prefixNorm);
+
+  const tailWords =
+    prefixWords.length > RAW_GLOBAL_REPETITION_PREFIX_TAIL_WORDS
+      ? prefixWords.slice(-RAW_GLOBAL_REPETITION_PREFIX_TAIL_WORDS)
+      : prefixWords;
+
+  if (tailWords.length < 100) return false; // Not enough history in the comparison window
+
+  const N_GRAM_SIZE = 3; // trigrams — more tolerant of small ASR drift than 5-grams
+  if (incomingWords.length < N_GRAM_SIZE) return false;
+
+  // Build a set of n-grams in the prefix tail only (bounded work)
+  const prefixNGrams = new Set<string>();
+  for (let i = 0; i <= tailWords.length - N_GRAM_SIZE; i++) {
+    const ngram = tailWords.slice(i, i + N_GRAM_SIZE).map(normalizeWordForFuzzyAppend).join(' ');
+    prefixNGrams.add(ngram);
+  }
+
+  let matchCount = 0;
+  const totalNGrams = incomingWords.length - N_GRAM_SIZE + 1;
+  
+  for (let i = 0; i <= incomingWords.length - N_GRAM_SIZE; i++) {
+    const ngram = incomingWords.slice(i, i + N_GRAM_SIZE).map(normalizeWordForFuzzyAppend).join(' ');
+    if (prefixNGrams.has(ngram)) {
+      matchCount++;
+    }
+  }
+
+  const repetitionRatio = matchCount / totalNGrams;
+  return repetitionRatio > 0.3;
+};
+
+/**
+ * מוסיף n-grams ארוכים ממילים חדשות שהתווספו ל-Set המצטבר.
+ * allWords — כל מילות הטקסט הממוזג לאחר העדכון.
+ * startFromWord — מאיזה אינדקס התחיל ה"חדש" (overlap של NGRAM_SIZE-1 מילים אחורה מובטח).
+ */
+const updateAntiHallucinationSet = (
+  ngramSet: Set<string>,
+  allWords: string[],
+  startFromWord: number
+): void => {
+  const overlapStart = Math.max(0, startFromWord - (ANTI_HALLUCINATION_NGRAM_SIZE - 1));
+  for (let i = overlapStart; i <= allWords.length - ANTI_HALLUCINATION_NGRAM_SIZE; i++) {
+    const ngram = allWords
+      .slice(i, i + ANTI_HALLUCINATION_NGRAM_SIZE)
+      .map(normalizeWordForFuzzyAppend)
+      .join(' ');
+    ngramSet.add(ngram);
+  }
+};
+
+/**
+ * מזהה העתקה מבנית (Structural Hallucination): מחפש n-grams של 32 מילה מהמקטע הנכנס
+ * ב-Set הגלובלי של הטקסט המאושר. מחזיר את הטקסט החתוך (לפני הבלוק המועתק)
+ * ומספר ההתאמות לצורך החלטה בשני שלבים.
+ * דילוג של NGRAM_SIZE-1 מיקומים אחרי כל התאמה מונע ספירה כפולה של n-grams חופפים.
+ */
+const detectStructuralHallucination = (
+  ngramSet: Set<string>,
+  incomingText: string
+): { matchCount: number; trimmedText: string } => {
+  const norm = normalizeTranscriptWhitespace(incomingText);
+  if (!norm) return { matchCount: 0, trimmedText: incomingText };
+
+  const words = splitTranscriptWords(norm);
+  if (words.length < ANTI_HALLUCINATION_NGRAM_SIZE) {
+    return { matchCount: 0, trimmedText: incomingText };
+  }
+
+  let matchCount = 0;
+  let firstMatchAt = -1;
+
+  for (let i = 0; i <= words.length - ANTI_HALLUCINATION_NGRAM_SIZE; i++) {
+    const ngram = words
+      .slice(i, i + ANTI_HALLUCINATION_NGRAM_SIZE)
+      .map(normalizeWordForFuzzyAppend)
+      .join(' ');
+    if (ngramSet.has(ngram)) {
+      if (firstMatchAt === -1) firstMatchAt = i;
+      matchCount += 1;
+      // Skip past this block to avoid double-counting overlapping n-grams from the same copy
+      i += ANTI_HALLUCINATION_NGRAM_SIZE - 1;
+    }
+  }
+
+  if (matchCount === 0 || firstMatchAt === -1) {
+    return { matchCount: 0, trimmedText: incomingText };
+  }
+
+  const trimmedWords = words.slice(0, firstMatchAt);
+  return { matchCount, trimmedText: trimmedWords.join(' ') };
+};
+
+/**
+ * Longest prefix of incomingWords that fuzzy-aligns to a contiguous window somewhere in the tail of prefixWords.
+ * Strided scan over prefix tail to keep cost bounded on long transcripts.
+ */
+const maxDuplicateLeadingPrefixLen = (prefixWords: string[], incomingWords: string[]): number => {
+  if (incomingWords.length < RAW_MERGE_DEDUP_MIN_INCOMING_WORDS || prefixWords.length < RAW_MERGE_DEDUP_MIN_MATCH_LEN) {
+    return 0;
+  }
+
+  const tail = prefixWords.slice(-Math.min(RAW_MERGE_DEDUP_PREFIX_SEARCH_TAIL_WORDS, prefixWords.length));
+  let best = 0;
+  const maxIncoming = incomingWords.length;
+
+  for (let start = 0; start < tail.length; start += RAW_MERGE_DEDUP_INDEX_STRIDE) {
+    let L = 0;
+    let matches = 0;
+    const maxL = Math.min(maxIncoming, tail.length - start);
+    while (L < maxL) {
+      const pw = normalizeWordForFuzzyAppend(tail[start + L]);
+      const iw = normalizeWordForFuzzyAppend(incomingWords[L]);
+      if (pw.length > 0 && iw.length > 0 && pw === iw) {
+        matches += 1;
+      }
+      L += 1;
+      if (L >= RAW_MERGE_DEDUP_MIN_MATCH_LEN) {
+        const ratio = matches / L;
+        if (ratio >= RAW_MERGE_DEDUP_WORD_MATCH_RATIO) {
+          best = Math.max(best, L);
+        }
+        if (ratio < RAW_MERGE_DEDUP_WORD_MATCH_RATIO - 0.12 && L >= RAW_MERGE_DEDUP_MIN_MATCH_LEN + 25) {
+          break;
+        }
+      }
+    }
+  }
+
+  return best;
+};
+
+const trimIncomingIfDuplicateBlockInPrefix = (prefixText: string, incomingText: string, depth: number = 0, isUnstable: boolean = false): string => {
+  const incomingNorm = normalizeTranscriptWhitespace(incomingText);
+  if (!incomingNorm) {
+    return incomingText;
+  }
+
+  const incomingWords = splitTranscriptWords(incomingNorm);
+  if (incomingWords.length < RAW_MERGE_DEDUP_MIN_INCOMING_WORDS) {
+    return incomingText;
+  }
+
+  const prefixWords = splitTranscriptWords(normalizeTranscriptWhitespace(prefixText));
+  
+  // Notice: We don't apply isUnstable to maxDuplicateLeadingPrefixLen as it uses different constants
+  // This could be enhanced in the future, but currently we focus on the main appendRawText path
+  const matchLen = maxDuplicateLeadingPrefixLen(prefixWords, incomingWords);
+  const coverOk =
+    matchLen >= RAW_MERGE_DEDUP_MIN_MATCH_LEN &&
+    matchLen >= Math.ceil(incomingWords.length * RAW_MERGE_DEDUP_COVER_INCOMING_RATIO);
+
+  if (!coverOk) {
+    return incomingText;
+  }
+
+  const remainderWords = incomingWords.slice(matchLen);
+  const remainder = remainderWords.join(' ');
+  console.warn('[Phase 1] Merge dedup: stripped leading block already present in transcript tail', {
+    strippedWords: matchLen,
+    incomingWords: incomingWords.length,
+    remainderWords: remainderWords.length,
+  });
+
+  if (!remainder.trim() || depth >= RAW_MERGE_DEDUP_MAX_RECURSE) {
+    return remainder;
+  }
+
+  return trimIncomingIfDuplicateBlockInPrefix(prefixText, remainder, depth + 1, isUnstable);
+};
+
+/** Cross-segment merge: strip model “rewind” duplicates, then boundary overlap merge. */
+const appendRawTextDeduped = (existingText: string, incomingText: string, isUnstable: boolean = false) => {
+  const trimmed = trimIncomingIfDuplicateBlockInPrefix(existingText, incomingText, 0, isUnstable);
+  return appendRawText(existingText, trimmed, isUnstable);
 };
 
 const getTranscriptTail = (text: string, maxWords: number = 160) => {
@@ -309,16 +704,225 @@ const buildSegmentStatus = (segmentIndex: number, totalSegments: number, detail?
   return detail ? `${prefix} ${detail}` : prefix;
 };
 
+type ApplySegmentMergeGuardsMode = 'live' | 'finalPass';
+
+type ApplySegmentMergeGuardsResult = {
+  mergedPrefix: string;
+  antiHallucinationIndexedWords: number;
+  segmentForArray: RawSegmentResult;
+  regurgitationRejected: boolean;
+  antiHallucinationFullReject: boolean;
+};
+
+/**
+ * שכבות הגנה משותפות לפני צירוף למיזוג גולמי: regurgitation גלובלי (מקטע > 0),
+ * אנטי־הזיות מבנית (n-gram ארוך), appendRawTextDeduped + עדכון Set.
+ * ב־live אין כאן לוג regurgitation מפורט — הקריאה ב־runWorker משלימה עם מונים.
+ */
+const applySegmentMergeGuardsAndAppend = (
+  mergedPrefix: string,
+  segment: RawSegmentResult,
+  segmentIndex: number,
+  ngramSet: Set<string>,
+  antiHallucinationIndexedWords: number,
+  opts: {
+    applyRepetitionAndAntiHallGuards: boolean;
+    mode: ApplySegmentMergeGuardsMode;
+  }
+): ApplySegmentMergeGuardsResult => {
+  const chunkLabel = segmentIndex + 1;
+  const logFinal = (msg: string) => {
+    if (opts.mode === 'finalPass') {
+      console.warn(`[Phase 1] Final merge: ${msg}`);
+    }
+  };
+
+  if (!segment.rawText) {
+    return {
+      mergedPrefix,
+      antiHallucinationIndexedWords,
+      segmentForArray: segment,
+      regurgitationRejected: false,
+      antiHallucinationFullReject: false,
+    };
+  }
+
+  let workingSeg = segment;
+  let regurgitationRejected = false;
+  let antiHallucinationFullReject = false;
+
+  if (opts.applyRepetitionAndAntiHallGuards && segmentIndex > 0) {
+    if (hasGlobalRepetition(mergedPrefix, workingSeg.rawText)) {
+      regurgitationRejected = true;
+      workingSeg = buildRawSegmentResult(
+        segment.window,
+        ` [חסר תמלול למקטע ${chunkLabel}] `,
+        workingSeg.isUnstable
+      );
+      logFinal(`chunk ${chunkLabel} — regurgitation vs prefix filtered; placeholder used.`);
+    } else if (ngramSet.size > 0 && workingSeg.rawText) {
+      const { matchCount, trimmedText } = detectStructuralHallucination(ngramSet, workingSeg.rawText);
+      if (matchCount >= ANTI_HALLUCINATION_REJECT_NGRAM_COUNT) {
+        const trimmedWordCount = countTranscriptWords(trimmedText);
+        if (trimmedWordCount >= ANTI_HALLUCINATION_MIN_WORDS_AFTER_TRIM) {
+          const prefixLog =
+            opts.mode === 'finalPass'
+              ? `[Phase 1] Final merge: anti-hallucination: chunk ${chunkLabel} trimmed — `
+              : `[Phase 1] Anti-hallucination: chunk ${chunkLabel} trimmed — `;
+          console.warn(
+            prefixLog +
+              `${workingSeg.wordCount - trimmedWordCount} hallucinated words removed.`,
+            {
+              originalWords: workingSeg.wordCount,
+              trimmedWords: trimmedWordCount,
+              ngramMatches: matchCount,
+            }
+          );
+          workingSeg = buildRawSegmentResult(segment.window, trimmedText, workingSeg.isUnstable);
+        } else {
+          const wpmGuard =
+            Number.isFinite(segment.wordsPerMinute) &&
+            segment.wordsPerMinute >= ANTI_HALL_FULL_REJECT_WPM_GUARD_FLOOR;
+          if (wpmGuard) {
+            const prefixLog =
+              opts.mode === 'finalPass'
+                ? `[Phase 1] Final merge: anti-hallucination: chunk ${chunkLabel} would be fully rejected — `
+                : `[Phase 1] Anti-hallucination: chunk ${chunkLabel} would be fully rejected — `;
+            console.warn(
+              prefixLog +
+                'WPM guard kept segment (dense speech; likely recap, not silent hallucination).',
+              {
+                wordCount: workingSeg.wordCount,
+                ngramMatches: matchCount,
+                wordsPerMinute: segment.wordsPerMinute,
+              },
+            );
+          } else {
+            const prefixLog =
+              opts.mode === 'finalPass'
+                ? `[Phase 1] Final merge: anti-hallucination: chunk ${chunkLabel} fully rejected — `
+                : `[Phase 1] Anti-hallucination: chunk ${chunkLabel} fully rejected — `;
+            console.warn(prefixLog + 'entire segment is structural hallucination.', {
+              wordCount: workingSeg.wordCount,
+              ngramMatches: matchCount,
+            });
+            workingSeg = buildRawSegmentResult(
+              segment.window,
+              ` [חסר תמלול למקטע ${chunkLabel}] `,
+              workingSeg.isUnstable
+            );
+            antiHallucinationFullReject = true;
+          }
+        }
+      } else if (matchCount === 1) {
+        if (workingSeg.wordCount >= ANTI_HALLUCINATION_SUSPECT_SINGLE_MATCH_MIN_WORDS) {
+          const trimmedWordCount = countTranscriptWords(trimmedText);
+          if (trimmedWordCount >= ANTI_HALLUCINATION_MIN_WORDS_AFTER_TRIM) {
+            const prefixLog =
+              opts.mode === 'finalPass'
+                ? `[Phase 1] Final merge: anti-hallucination: chunk ${chunkLabel} suspect (1 n-gram) trimmed — `
+                : `[Phase 1] Anti-hallucination: chunk ${chunkLabel} suspect (1 n-gram) trimmed — `;
+            console.warn(
+              prefixLog + `${workingSeg.wordCount - trimmedWordCount} words removed (long segment).`,
+              {
+                originalWords: workingSeg.wordCount,
+                trimmedWords: trimmedWordCount,
+                ngramMatches: matchCount,
+              }
+            );
+            workingSeg = buildRawSegmentResult(segment.window, trimmedText, workingSeg.isUnstable);
+          } else {
+            const wpmGuardSuspect =
+              Number.isFinite(segment.wordsPerMinute) &&
+              segment.wordsPerMinute >= ANTI_HALL_FULL_REJECT_WPM_GUARD_FLOOR;
+            if (wpmGuardSuspect) {
+              const prefixLog =
+                opts.mode === 'finalPass'
+                  ? `[Phase 1] Final merge: anti-hallucination: chunk ${chunkLabel} suspect (1 n-gram) would be fully rejected — `
+                  : `[Phase 1] Anti-hallucination: chunk ${chunkLabel} suspect (1 n-gram) would be fully rejected — `;
+              console.warn(
+                prefixLog +
+                  'WPM guard kept segment (dense speech; trim would leave too few words).',
+                {
+                  wordCount: workingSeg.wordCount,
+                  ngramMatches: matchCount,
+                  wordsPerMinute: segment.wordsPerMinute,
+                },
+              );
+            } else {
+              const prefixLog =
+                opts.mode === 'finalPass'
+                  ? `[Phase 1] Final merge: anti-hallucination: chunk ${chunkLabel} suspect (1 n-gram) fully rejected — `
+                  : `[Phase 1] Anti-hallucination: chunk ${chunkLabel} suspect (1 n-gram) fully rejected — `;
+              console.warn(prefixLog + 'long segment; trim would leave too few words.', {
+                wordCount: workingSeg.wordCount,
+                ngramMatches: matchCount,
+              });
+              workingSeg = buildRawSegmentResult(
+                segment.window,
+                ` [חסר תמלול למקטע ${chunkLabel}] `,
+                workingSeg.isUnstable
+              );
+              antiHallucinationFullReject = true;
+            }
+          }
+        } else {
+          const prefixLog =
+            opts.mode === 'finalPass'
+              ? `[Phase 1] Final merge: anti-hallucination: chunk ${chunkLabel} is suspect (1 long n-gram match) — kept.`
+              : `[Phase 1] Anti-hallucination: chunk ${chunkLabel} is suspect (1 long n-gram match) — kept.`;
+          console.info(prefixLog, { wordCount: workingSeg.wordCount });
+        }
+      }
+    }
+  }
+
+  if (!workingSeg.rawText) {
+    return {
+      mergedPrefix,
+      antiHallucinationIndexedWords,
+      segmentForArray: workingSeg,
+      regurgitationRejected,
+      antiHallucinationFullReject,
+    };
+  }
+
+  const newMerged = appendRawTextDeduped(mergedPrefix, workingSeg.rawText, workingSeg.isUnstable);
+  const cacheWords = splitTranscriptWords(normalizeTranscriptWhitespace(newMerged));
+  updateAntiHallucinationSet(ngramSet, cacheWords, antiHallucinationIndexedWords);
+
+  return {
+    mergedPrefix: newMerged,
+    antiHallucinationIndexedWords: cacheWords.length,
+    segmentForArray: workingSeg,
+    regurgitationRejected,
+    antiHallucinationFullReject,
+  };
+};
+
 const mergeOrderedRawSegmentTexts = (segments: Array<RawSegmentResult | undefined>) => {
   let mergedText = '';
+  const ngramSet = new Set<string>();
+  let antiHallucinationIndexedWords = 0;
 
-  for (const segment of segments) {
-    if (!segment?.rawText) {
-      continue;
+  segments.forEach((segment, segmentIndex) => {
+    if (!segment) {
+      return;
     }
-
-    mergedText = appendRawText(mergedText, segment.rawText);
-  }
+    const out = applySegmentMergeGuardsAndAppend(
+      mergedText,
+      segment,
+      segmentIndex,
+      ngramSet,
+      antiHallucinationIndexedWords,
+      {
+        applyRepetitionAndAntiHallGuards: segmentIndex > 0,
+        mode: 'finalPass',
+      }
+    );
+    mergedText = out.mergedPrefix;
+    antiHallucinationIndexedWords = out.antiHallucinationIndexedWords;
+  });
 
   return mergedText;
 };
@@ -430,6 +1034,7 @@ const extractRawSegmentAttempt = async (
   const base64Data = await fileToBase64(segmentBlob);
   let segmentRawText = '';
   let continuationPass = 0;
+  let lastFinishReason: string | null = null;
 
   while (continuationPass < 4) {
     let finishReason: string | null = null;
@@ -472,7 +1077,20 @@ const extractRawSegmentAttempt = async (
       }
     );
 
-    segmentRawText = appendRawText(segmentRawText, generatedText);
+    if (!generatedText || !generatedText.trim()) {
+      console.warn('[TranscriptionDiag] Empty response received from model', {
+        segment: getSegmentLogLabel(window),
+        segmentIndex: window.segmentIndex,
+        continuationPass,
+        finishReason,
+        durationSec: window.durationSec,
+      });
+    }
+
+    const isUnstable = strictnessLevel > 0 || continuationPass > 0;
+    segmentRawText = appendRawText(segmentRawText, generatedText, isUnstable);
+
+    lastFinishReason = finishReason;
 
     if (finishReason === 'LENGTH') {
       console.info('[TranscriptionDiag] Chunk cut off - triggering auto-continuation', {
@@ -486,7 +1104,7 @@ const extractRawSegmentAttempt = async (
     break;
   }
 
-  return segmentRawText;
+  return { rawText: segmentRawText, finishReason: lastFinishReason };
 };
 
 const splitWindowForRecovery = (window: MediaSegmentWindow): MediaSegmentWindow[] => {
@@ -514,11 +1132,12 @@ const splitWindowForRecovery = (window: MediaSegmentWindow): MediaSegmentWindow[
   ];
 };
 
-const buildRawSegmentResult = (window: MediaSegmentWindow, rawText: string): RawSegmentResult => ({
+const buildRawSegmentResult = (window: MediaSegmentWindow, rawText: string, isUnstable: boolean = false): RawSegmentResult => ({
   window,
   rawText,
   wordCount: countTranscriptWords(rawText),
   wordsPerMinute: window.durationSec > 0 ? countTranscriptWords(rawText) / (window.durationSec / 60) : 0,
+  isUnstable,
 });
 
 const transcribeRecoveredSplitSegment = async (
@@ -538,8 +1157,10 @@ const transcribeRecoveredSplitSegment = async (
     );
   }
 
-  const mergedRecoveryText = recoveryResults.reduce((mergedText, result) => appendRawText(mergedText, result.rawText), '');
-  const recoveredResult = buildRawSegmentResult(window, mergedRecoveryText);
+  // Notice: using isUnstable=true (we use recoveryDepth > 0 as the indicator)
+  const isUnstable = true;
+  const mergedRecoveryText = recoveryResults.reduce((mergedText, result) => appendRawTextDeduped(mergedText, result.rawText, isUnstable), '');
+  const recoveredResult = buildRawSegmentResult(window, mergedRecoveryText, isUnstable);
   const mergedRetryThreshold = getChunkRetryThreshold(window);
   const mergedWarningThreshold = getChunkWarningThreshold(window);
 
@@ -572,9 +1193,10 @@ const transcribeSingleMediaSegment = async (
   let bestResult: RawSegmentResult | null = null;
   const warningThreshold = getChunkWarningThreshold(window);
   const retryThreshold = getChunkRetryThreshold(window);
+  const maxCeiling = getChunkMaxWordCeiling(window);
 
   for (let attemptIndex = 0; attemptIndex < RAW_SEGMENT_MAX_VALIDATION_ATTEMPTS; attemptIndex += 1) {
-    const segmentRawText = await extractRawSegmentAttempt(
+    const { rawText: segmentRawText, finishReason } = await extractRawSegmentAttempt(
       file,
       window,
       totalSegments,
@@ -582,10 +1204,29 @@ const transcribeSingleMediaSegment = async (
       abortSignal,
       attemptIndex
     );
-    const segmentResult = buildRawSegmentResult(window, segmentRawText);
+    const isUnstable = attemptIndex > 0 || recoveryDepth > 0;
+    const segmentResult = buildRawSegmentResult(window, segmentRawText, isUnstable);
+
+    if (segmentResult.wordCount > maxCeiling) {
+      console.warn(
+        `[Phase 1] ${getSegmentLogLabel(window)} rejected: ${segmentResult.wordCount} words exceeds ceiling ${maxCeiling} (~${RAW_SEGMENT_MAX_WPM_CEILING} WPM cap for ${window.durationSec.toFixed(0)}s window).`
+      );
+      if (attemptIndex < RAW_SEGMENT_MAX_VALIDATION_ATTEMPTS - 1) {
+        console.warn(`[Phase 1] ${getSegmentLogLabel(window)} retrying after runaway-length rejection...`);
+      }
+      continue;
+    }
 
     if (!bestResult || segmentResult.wordCount > bestResult.wordCount) {
       bestResult = segmentResult;
+    }
+
+    const isNearEnd = window.segmentIndex >= totalSegments * 0.75;
+    const isSilence = segmentResult.wordCount < retryThreshold && finishReason === 'STOP';
+
+    if (isNearEnd && isSilence) {
+      console.log(`[Phase 1] ${getSegmentLogLabel(window)} completed with low/zero words due to EOF silence (finishReason: STOP). Accepting gracefully.`);
+      return segmentResult;
     }
 
     console.log(`[Phase 1] ${getSegmentLogLabel(window)} completed with ${segmentResult.wordCount} words (${segmentResult.wordsPerMinute.toFixed(1)} WPM).`);
@@ -601,6 +1242,22 @@ const transcribeSingleMediaSegment = async (
     if (attemptIndex < RAW_SEGMENT_MAX_VALIDATION_ATTEMPTS - 1) {
       console.warn(`[Phase 1] ${getSegmentLogLabel(window)} failed hard validation (${segmentResult.wordCount} words < ${retryThreshold}). Retrying with stricter instructions...`);
     }
+  }
+
+  if (!bestResult) {
+    reportTranscriptionRuntimeError(
+      'RAW_RUNAWAY_ERROR',
+      `${getSegmentLogLabel(window)} produced no valid transcript: every attempt exceeded the word ceiling (${maxCeiling} words).`,
+      { window, maxCeiling, durationSec: window.durationSec }
+    );
+    if (recoveryDepth > 0) {
+      throw new Error(`${getSegmentLogLabel(window)} produced runaway output after recovery split; safety limits exceeded.`);
+    }
+    if (window.durationSec >= RAW_SEGMENT_RECOVERY_MIN_DURATION_SEC) {
+      console.warn(`[Phase 1] ${getSegmentLogLabel(window)} runaway on all direct attempts; splitting for recovery...`);
+      return transcribeRecoveredSplitSegment(file, window, totalSegments, onStatus, abortSignal, recoveryDepth);
+    }
+    throw new Error(`${getSegmentLogLabel(window)} produced runaway output that exceeded safety limits.`);
   }
 
   if (recoveryDepth > 0) {
@@ -621,6 +1278,74 @@ const transcribeSingleMediaSegment = async (
   );
   throw new Error(`${getSegmentLogLabel(window)} returned too few words for reliable verbatim extraction.`);
 };
+
+const delayMs = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** Matches placeholder inserted when a segment fails (see runWorker catch). */
+const RAW_PLACEHOLDER_SNIPPET = 'חסר תמלול למקטע';
+
+function isRawSegmentPlaceholderText(rawText: string): boolean {
+  return rawText.includes(RAW_PLACEHOLDER_SNIPPET);
+}
+
+/**
+ * מסיר מקטעי placeholder של שלב 1 מהמחרוזת הממוזגת לפני החזרה/הורדה.
+ * לא משנה את תוכן המקטעים ב-array — רק את פלט המיזוג הסופי.
+ */
+const stripPhase1PlaceholderSnippets = (text: string): string => {
+  if (!text) {
+    return text;
+  }
+  return text.replace(/\s*\[\s*חסר\s+תמלול\s+למקטע\s+\d+\s*\]\s*/gu, ' ');
+};
+
+/**
+ * חותך את הטקסט אחרי מילת סיום טיפוסית לשיעור, רק אם המופע נמצא באחוז האחרון של הטקסט
+ * ובגבולות מילה — מפחית הזיות אחרי סוף הדיבור בלי לחתוך "לתועלת" באמצע דוגמה מוקדמת.
+ */
+const clipRawTranscriptAfterLessonEnd = (text: string): string => {
+  const norm = normalizeTranscriptWhitespace(text);
+  if (!norm || norm.length < RAW_LESSON_END_PHRASE.length) {
+    return norm;
+  }
+  const phrase = RAW_LESSON_END_PHRASE;
+  const tailStartChar = Math.floor(norm.length * (1 - RAW_LESSON_END_TAIL_CHAR_FRACTION));
+  let searchEnd = norm.length;
+  let chosen = -1;
+
+  while (searchEnd > 0) {
+    const idx = norm.lastIndexOf(phrase, searchEnd - 1);
+    if (idx < 0) {
+      break;
+    }
+    const before = idx === 0 ? ' ' : norm.charAt(idx - 1);
+    const endIdx = idx + phrase.length;
+    const after = endIdx >= norm.length ? ' ' : norm.charAt(endIdx);
+    const atWordEdge = /\s/u.test(before) && /\s/u.test(after);
+    if (atWordEdge && idx >= tailStartChar) {
+      chosen = idx;
+      break;
+    }
+    searchEnd = idx;
+  }
+
+  if (chosen < 0) {
+    return norm;
+  }
+  return norm.slice(0, chosen + phrase.length).trim();
+};
+
+function isAbortLikeError(err: unknown): boolean {
+  return (
+    (err as { name?: string })?.name === 'AbortError' ||
+    (err as { message?: string })?.message === 'AbortError' ||
+    (typeof DOMException !== 'undefined' && err instanceof DOMException && err.name === 'AbortError')
+  );
+}
+
+/** Immediate waves before placeholder (network / transient failures); separate from inner 80/120 validation. */
+const RAW_SEGMENT_OUTER_RETRY_MAX = 3;
+const RAW_SEGMENT_OUTER_RETRY_DELAYS_MS = [800, 1600, 2400];
 
 const transcribeRawMediaSegments = async (
   file: File,
@@ -649,6 +1374,53 @@ const transcribeRawMediaSegments = async (
     return { promise, resolve };
   });
 
+  const extractionControl = { skipRemainingWindows: false };
+  /** מונע קריאות מיותרות ל-onOriginalText/onStatus כשהמחרוזת הממוזגת לא השתנתה. */
+  let lastEmittedMergedRawText: string | null = null;
+  let contiguousMergedRawTextCache = '';
+  let consecutiveRegurgitationSkips = 0;
+  /** מונה דחיות anti-hallucination רצופות — לזיהוי סיום שיעור אוטומטי. */
+  let consecutiveAntiHallucinationRejects = 0;
+  /** מונה מקטעים רצופים עם צניחת WPM חדה — עצירה רק אחרי אישור כפול. */
+  let consecutiveSharpWpmDrops = 0;
+  /**
+   * אינדקסים של מקטעים שנדחו כ-anti-hallucination (סיום שיעור) —
+   * Recovery מדלג עליהם כדי לא לבזבז זמן על אודיו שקט/מחזורי.
+   */
+  const lessonEndSegmentIndices = new Set<number>();
+  const globalAntiHallucinationNgramSet = new Set<string>();
+  let antiHallucinationIndexedWords = 0;
+  const earlyStopPhase1Controller = new AbortController();
+
+  const mergePhase1EarlyStopAbort = (userSignal: AbortSignal | undefined, earlyStopSignal: AbortSignal): AbortSignal => {
+    if (typeof AbortSignal !== 'undefined' && 'any' in AbortSignal && typeof AbortSignal.any === 'function') {
+      return AbortSignal.any(userSignal ? [earlyStopSignal, userSignal] : [earlyStopSignal]);
+    }
+    const merged = new AbortController();
+    const abortMerged = () => {
+      try {
+        merged.abort();
+      } catch {
+        /* noop */
+      }
+    };
+    if (userSignal) {
+      if (userSignal.aborted) abortMerged();
+      else userSignal.addEventListener('abort', abortMerged, { once: true });
+    }
+    earlyStopSignal.addEventListener('abort', abortMerged, { once: true });
+    return merged.signal;
+  };
+
+  /** User abort OR early-stop: passed only into transcribe so in-flight API calls cancel; loop still uses `abortSignal` alone. */
+  const transcribePhase1AbortSignal = mergePhase1EarlyStopAbort(abortSignal, earlyStopPhase1Controller.signal);
+
+  const triggerPhase1EarlyStopAbort = () => {
+    if (!earlyStopPhase1Controller.signal.aborted) {
+      earlyStopPhase1Controller.abort();
+    }
+  };
+
   const runWorker = async () => {
     while (nextWindowIndex < windows.length) {
       if (abortSignal?.aborted) {
@@ -664,26 +1436,56 @@ const transcribeRawMediaSegments = async (
           onStatus(buildSegmentStatus(window.segmentIndex, windows.length, 'Preparing audio slice...'));
         }
 
-        // Run transcription without waiting on the gate — allows true parallelism.
-        try {
-          const segmentResult = await transcribeSingleMediaSegment(
-            file,
-            window,
-            windows.length,
-            onStatus,
-            abortSignal
-          );
+        if (extractionControl.skipRemainingWindows) {
+          completedSegmentResults[currentIndex] = buildRawSegmentResult(window, '');
+          completedSegments += 1;
+        } else {
+          // Run transcription without waiting on the gate — allows true parallelism.
+          let segmentHandled = false;
+          for (let outerWave = 0; outerWave < RAW_SEGMENT_OUTER_RETRY_MAX && !segmentHandled; outerWave += 1) {
+            try {
+              const segmentResult = await transcribeSingleMediaSegment(
+                file,
+                window,
+                windows.length,
+                onStatus,
+                transcribePhase1AbortSignal
+              );
 
-          completedSegmentResults[currentIndex] = segmentResult;
-          completedSegments += 1;
-        } catch (err: any) {
-          if (err.message === 'AbortError') {
-            throw err;
+              completedSegmentResults[currentIndex] = segmentResult;
+              completedSegments += 1;
+              segmentHandled = true;
+            } catch (err: unknown) {
+              if (isAbortLikeError(err)) {
+                if (abortSignal?.aborted) {
+                  throw err;
+                }
+                console.warn(`[Phase 1] Segment ${currentIndex + 1} cancelled (early-stop abort).`);
+                completedSegmentResults[currentIndex] = buildRawSegmentResult(window, '');
+                completedSegments += 1;
+                segmentHandled = true;
+              } else if (outerWave < RAW_SEGMENT_OUTER_RETRY_MAX - 1) {
+                const waitMs = RAW_SEGMENT_OUTER_RETRY_DELAYS_MS[outerWave] ?? 1200;
+                console.warn(
+                  `[Phase 1] ${getSegmentLogLabel(window)} failed (outer attempt ${outerWave + 1}/${RAW_SEGMENT_OUTER_RETRY_MAX}). Retrying in ${waitMs}ms...`,
+                  err
+                );
+                await delayMs(waitMs);
+              } else {
+                console.error(
+                  `[Phase 1] ${getSegmentLogLabel(window)} failed after ${RAW_SEGMENT_OUTER_RETRY_MAX} outer attempts. Skipping segment to allow graceful recovery.`,
+                  err
+                );
+                completedSegmentResults[currentIndex] = buildRawSegmentResult(
+                  window,
+                  ` [חסר תמלול למקטע ${currentIndex + 1}] `
+                );
+                completedSegments += 1;
+                failedSegments += 1;
+                segmentHandled = true;
+              }
+            }
           }
-          console.error(`[Phase 1] ${getSegmentLogLabel(window)} failed exhaustively. Skipping segment to allow graceful recovery.`, err);
-          completedSegmentResults[currentIndex] = buildRawSegmentResult(window, ` [חסר תמלול למקטע ${currentIndex + 1}] `);
-          completedSegments += 1;
-          failedSegments += 1;
         }
 
         // Wait for the previous segment's gate before reporting results, to
@@ -692,23 +1494,182 @@ const transcribeRawMediaSegments = async (
           await completionGates[currentIndex - 1].promise;
         }
 
-        // Re-check abort after potentially waiting on the gate.
+        // Re-check user abort after potentially waiting on the gate (early-stop does not kill the workers).
         if (abortSignal?.aborted) {
           throw new Error('AbortError');
         }
 
-        const contiguousMergedRawText = getContiguousMergedRawText(completedSegmentResults);
-        const mergedPrefixWordCount = countTranscriptWords(contiguousMergedRawText);
-        const contiguousCompletedSegmentCount = getContiguousCompletedSegmentCount(completedSegmentResults);
+        // Yield to main thread to prevent UI freeze before heavy operations
+        await delayMs(0);
+
+        // --- Shared merge guards (regurgitation, anti-hall) + deduped append + n-gram Set ---
+        const preGuardSegment =
+          completedSegmentResults[currentIndex] ?? buildRawSegmentResult(window, '');
+        const applyRepetitionAndAntiHallGuards =
+          currentIndex > 0 && !extractionControl.skipRemainingWindows;
+
+        const mergeOut = applySegmentMergeGuardsAndAppend(
+          contiguousMergedRawTextCache,
+          preGuardSegment,
+          currentIndex,
+          globalAntiHallucinationNgramSet,
+          antiHallucinationIndexedWords,
+          {
+            applyRepetitionAndAntiHallGuards,
+            mode: 'live',
+          }
+        );
+
+        completedSegmentResults[currentIndex] = mergeOut.segmentForArray;
+
+        if (mergeOut.regurgitationRejected) {
+          consecutiveRegurgitationSkips += 1;
+          failedSegments += 1;
+          console.warn(`[Phase 1] Skip & continue: chunk ${currentIndex + 1} regurgitates past content; placeholder inserted.`, {
+            segmentIndex: currentIndex + 1,
+            wordCount: preGuardSegment.wordCount,
+            consecutiveRegurgitationSkips,
+            failedSegments,
+            completedSegments,
+          });
+          const failRate = completedSegments > 0 ? failedSegments / completedSegments : 0;
+          const tooManyConsecutive = consecutiveRegurgitationSkips >= RAW_REGURGITATION_MAX_CONSECUTIVE_SKIPS;
+          const tooHighFailRate =
+            completedSegments >= RAW_REGURGITATION_MIN_SEGMENTS_FOR_FAIL_RATE &&
+            failRate >= RAW_REGURGITATION_MAX_FAIL_RATE;
+          if (tooManyConsecutive || tooHighFailRate) {
+            console.warn('[Phase 1] Safety stop: too many regurgitation skips or failure rate too high; remaining windows cancelled.', {
+              tooManyConsecutive,
+              tooHighFailRate,
+              consecutiveRegurgitationSkips,
+              failRate,
+            });
+            extractionControl.skipRemainingWindows = true;
+            triggerPhase1EarlyStopAbort();
+          }
+        } else if (applyRepetitionAndAntiHallGuards) {
+          consecutiveRegurgitationSkips = 0;
+        }
+
+        if (mergeOut.antiHallucinationFullReject) {
+          failedSegments += 1;
+          lessonEndSegmentIndices.add(currentIndex);
+          consecutiveAntiHallucinationRejects += 1;
+          const segmentProgressFraction =
+            windows.length > 0 ? (currentIndex + 1) / windows.length : 1;
+          const audioProgressFraction =
+            durationSec > 0
+              ? Math.min(1, window.endSec / durationSec)
+              : segmentProgressFraction;
+          const nearEndForAntiHallEarlyStop =
+            segmentProgressFraction >= RAW_ANTI_HALL_EARLY_STOP_MIN_PROGRESS_FRACTION ||
+            audioProgressFraction >= RAW_ANTI_HALL_EARLY_STOP_MIN_PROGRESS_FRACTION;
+
+          if (
+            nearEndForAntiHallEarlyStop &&
+            consecutiveAntiHallucinationRejects >= RAW_ANTI_HALLUCINATION_MAX_CONSECUTIVE_REJECTS &&
+            !extractionControl.skipRemainingWindows
+          ) {
+            console.warn(
+              '[Phase 1] Early stop: consecutive anti-hallucination rejects reached threshold; lesson assumed ended.',
+              {
+                segmentIndex: currentIndex + 1,
+                consecutiveAntiHallucinationRejects,
+                failedSegments,
+                completedSegments,
+                segmentProgressFraction,
+                audioProgressFraction,
+              }
+            );
+            extractionControl.skipRemainingWindows = true;
+            triggerPhase1EarlyStopAbort();
+          } else if (
+            !nearEndForAntiHallEarlyStop &&
+            consecutiveAntiHallucinationRejects >= RAW_ANTI_HALLUCINATION_MAX_CONSECUTIVE_REJECTS &&
+            !extractionControl.skipRemainingWindows
+          ) {
+            console.info(
+              '[Phase 1] Anti-hallucination: consecutive reject threshold reached before end of file; progress guard — continuing Phase 1.',
+              {
+                segmentIndex: currentIndex + 1,
+                totalSegments: windows.length,
+                segmentProgressFraction,
+                audioProgressFraction,
+                consecutiveAntiHallucinationRejects,
+              },
+            );
+            consecutiveAntiHallucinationRejects = 0;
+          }
+        } else {
+          consecutiveAntiHallucinationRejects = 0;
+        }
+
+        contiguousMergedRawTextCache = mergeOut.mergedPrefix;
+        antiHallucinationIndexedWords = mergeOut.antiHallucinationIndexedWords;
+
+        const mergedPrefixWordCount = countTranscriptWords(contiguousMergedRawTextCache);
+        const contiguousCompletedSegmentCount = currentIndex + 1;
 
         console.log(`[Phase 1] Merged prefix advanced to ${mergedPrefixWordCount} words across ${contiguousCompletedSegmentCount} sequential chunks.`);
 
-        if (onOriginalText && contiguousMergedRawText) {
-          onOriginalText(contiguousMergedRawText);
+        if (contiguousMergedRawTextCache !== lastEmittedMergedRawText) {
+          lastEmittedMergedRawText = contiguousMergedRawTextCache;
+          if (onOriginalText && contiguousMergedRawTextCache) {
+            onOriginalText(contiguousMergedRawTextCache);
+          }
+          if (onStatus) {
+            onStatus(buildSegmentStatus(window.segmentIndex, windows.length, `${countTranscriptWords(contiguousMergedRawTextCache)} words extracted`));
+          }
         }
 
-        if (onStatus) {
-          onStatus(buildSegmentStatus(window.segmentIndex, windows.length, `${countTranscriptWords(contiguousMergedRawText)} words extracted`));
+        const finalSeg = completedSegmentResults[currentIndex];
+        if (finalSeg && !extractionControl.skipRemainingWindows) {
+          if (isRunawayRepetitiveRawSegment(finalSeg.rawText)) {
+            console.warn('[Phase 1] Early stop: runaway repetitive raw segment; remaining windows skipped.', {
+              segmentIndex: currentIndex + 1,
+              wordCount: finalSeg.wordCount,
+            });
+            extractionControl.skipRemainingWindows = true;
+            triggerPhase1EarlyStopAbort();
+          } else if (currentIndex >= RAW_EARLY_STOP_MIN_INDEX) {
+            let sumWpm = 0;
+            let priorCount = 0;
+            for (
+              let pi = Math.max(0, currentIndex - RAW_EARLY_STOP_PRIOR_SEGMENTS);
+              pi < currentIndex;
+              pi += 1
+            ) {
+              const prior = completedSegmentResults[pi];
+              if (prior && countTranscriptWords(prior.rawText) > 0) {
+                sumWpm += prior.wordsPerMinute;
+                priorCount += 1;
+              }
+            }
+            const avgPrev = priorCount > 0 ? sumWpm / priorCount : 0;
+            const wpm = finalSeg.wordsPerMinute;
+            const wc = finalSeg.wordCount;
+            const sharpWpmDrop =
+              wc >= RAW_EARLY_STOP_MIN_WORDS &&
+              avgPrev >= RAW_EARLY_STOP_AVG_WPM_FLOOR &&
+              wpm < RAW_EARLY_STOP_WPM_ABS &&
+              wpm < avgPrev * RAW_EARLY_STOP_WPM_RATIO_OF_AVG;
+            if (sharpWpmDrop) {
+              consecutiveSharpWpmDrops += 1;
+              if (consecutiveSharpWpmDrops >= RAW_EARLY_STOP_WPM_CONSECUTIVE_REQUIRED) {
+                console.warn('[Phase 1] Early stop: sharp WPM drop vs recent segments (confirmed on consecutive segments); remaining windows skipped.', {
+                  segmentIndex: currentIndex + 1,
+                  wpm,
+                  avgPrevPriorSegments: avgPrev,
+                  wordCount: wc,
+                  consecutiveSharpWpmDrops,
+                });
+                extractionControl.skipRemainingWindows = true;
+                triggerPhase1EarlyStopAbort();
+              }
+            } else {
+              consecutiveSharpWpmDrops = 0;
+            }
+          }
         }
       } finally {
         // Always resolve the gate — even on AbortError — so that any worker
@@ -722,14 +1683,79 @@ const transcribeRawMediaSegments = async (
     Array.from({ length: Math.min(RAW_SEGMENT_CONCURRENCY, windows.length) }, () => runWorker())
   );
 
-  const accumulatedRawText = mergeOrderedRawSegmentTexts(completedSegmentResults);
+  const placeholderIndices: number[] = [];
+  for (let pi = 0; pi < completedSegmentResults.length; pi += 1) {
+    const seg = completedSegmentResults[pi];
+    if (seg && isRawSegmentPlaceholderText(seg.rawText)) {
+      placeholderIndices.push(pi);
+    }
+  }
 
-  if (onOriginalText) {
+  const recoverableIndices = placeholderIndices.filter((idx) => !lessonEndSegmentIndices.has(idx));
+  const skippedLessonEndCount = placeholderIndices.length - recoverableIndices.length;
+
+  if (skippedLessonEndCount > 0) {
+    console.info(
+      `[Phase 1] Recovery skipping ${skippedLessonEndCount} lesson-end segment(s) (anti-hallucination classified); no API call needed.`,
+      { skippedIndices: [...lessonEndSegmentIndices].filter((i) => placeholderIndices.includes(i)).map((i) => i + 1) }
+    );
+  }
+
+  if (recoverableIndices.length > 0 && !abortSignal?.aborted) {
+    console.warn(
+      `[Phase 1] End-of-phase-1 recovery: retrying ${recoverableIndices.length} placeholder segment(s) (user abort only; early-stop API signal not used here).`
+    );
+    for (const idx of recoverableIndices) {
+      const window = windows[idx];
+      let recovered = false;
+      for (let outerWave = 0; outerWave < RAW_SEGMENT_OUTER_RETRY_MAX && !recovered; outerWave += 1) {
+        try {
+          const segmentResult = await transcribeSingleMediaSegment(
+            file,
+            window,
+            windows.length,
+            onStatus,
+            abortSignal
+          );
+          completedSegmentResults[idx] = segmentResult;
+          recovered = true;
+          console.info(`[Phase 1] Recovery succeeded for segment ${idx + 1}.`);
+        } catch (err: unknown) {
+          if (isAbortLikeError(err)) {
+            if (abortSignal?.aborted) {
+              console.warn(`[Phase 1] Recovery aborted by user for segment ${idx + 1}.`);
+            }
+            break;
+          }
+          if (outerWave < RAW_SEGMENT_OUTER_RETRY_MAX - 1) {
+            const waitMs = RAW_SEGMENT_OUTER_RETRY_DELAYS_MS[outerWave] ?? 1200;
+            console.warn(
+              `[Phase 1] Recovery segment ${idx + 1} failed (attempt ${outerWave + 1}/${RAW_SEGMENT_OUTER_RETRY_MAX}). Retrying in ${waitMs}ms...`,
+              err
+            );
+            await delayMs(waitMs);
+          } else {
+            console.error(`[Phase 1] Recovery exhausted for segment ${idx + 1}; placeholder kept.`, err);
+          }
+        }
+      }
+    }
+  }
+
+  failedSegments = completedSegmentResults.filter(
+    (seg) => seg && isRawSegmentPlaceholderText(seg.rawText)
+  ).length;
+
+  let accumulatedRawText = mergeOrderedRawSegmentTexts(completedSegmentResults);
+  accumulatedRawText = clipRawTranscriptAfterLessonEnd(accumulatedRawText);
+  accumulatedRawText = normalizeTranscriptWhitespace(stripPhase1PlaceholderSnippets(accumulatedRawText));
+
+  if (onOriginalText && accumulatedRawText !== lastEmittedMergedRawText) {
     onOriginalText(accumulatedRawText);
   }
 
   if (failedSegments > 0) {
-    console.warn(`[Phase 1] ${failedSegments} of ${windows.length} segments failed and were replaced with placeholders.`);
+    console.warn(`[Phase 1] ${failedSegments} of ${windows.length} segments still have placeholders after recovery.`);
   }
 
   return {
@@ -850,9 +1876,9 @@ async function generateContentWithRetry(
       if (Array.isArray(fallbackModels) && fallbackModels.length > 0) {
         modelToUse = fallbackModels[Math.min(retries, fallbackModels.length - 1)];
       } else if (retries >= 6) {
-        modelToUse = "gemini-1.5-pro-002";
+        modelToUse = "gemini-2.5-flash-lite";
       } else if (retries >= 3) {
-        modelToUse = "gemini-2.0-flash";
+        modelToUse = "gemini-2.5-flash";
       }
 
       console.info(`[TranscriptionDiag] Starting ${diagnosticLabel}, attempt ${retries + 1}/${maxRetries + 1}, model=${modelToUse}`);
@@ -1068,9 +2094,9 @@ function getSystemInstruction(chunkWordCount?: number, speakerNames?: string[], 
     return customPrompt;
   }
 
-  let wordCountInstruction = "2. CRITICAL - NO CONTENT LOSS: The output length MUST be at least 90% of the input length. Summarizing, omitting content, or skipping sections is a catastrophic failure. You are only allowed up to 10% reduction for cleaning up spoken text.";
+  let wordCountInstruction = "2. CRITICAL - NO CONTENT LOSS: The output length MUST be at least 80% of the input length. Summarizing, omitting content, or skipping sections is a catastrophic failure. You are only allowed up to 20% reduction for cleaning up spoken text.";
   if (chunkWordCount) {
-    const minWords = Math.floor(chunkWordCount * 0.90);
+    const minWords = Math.floor(chunkWordCount * 0.80);
     wordCountInstruction = `2. CRITICAL - NO CONTENT LOSS: The original source chunk has approximately ${chunkWordCount} words. The output length MUST be at least ${minWords} words. Summarizing or omitting content is a catastrophic failure. DO NOT SUMMARIZE. DO NOT REPEAT TEXT JUST TO REACH THE WORD COUNT. DO NOT start the transcription from the beginning.`;
   }
 
@@ -1280,6 +2306,7 @@ export async function formatLesson(
         if (results[globalIndex]) return;
 
         const chunkWordCount = chunk.trim().split(/\s+/).filter(w => w.length > 0).length;
+        const maxFormattedWords = Math.ceil(chunkWordCount * FORMAT_CHUNK_MAX_WORD_RATIO);
         let chunkSystemInstruction = getSystemInstruction(chunkWordCount, speakerNames, transcriptionType, customPrompt);
 
         console.info(`[TranscriptionDiag] Chunk ${globalIndex + 1}/${chunks.length} start, sourceWords=${chunkWordCount}`);
@@ -1316,7 +2343,7 @@ export async function formatLesson(
 
           // Validation
           const resultWordCount = chunkTextResult.trim().split(/\s+/).filter(w => w.length > 0).length;
-          const minWords = Math.floor(chunkWordCount * 0.88); // Stricter 88% minimum threshold
+          const minWords = Math.floor(chunkWordCount * 0.80);
 
           // Check for duplications (paragraphs repeated)
           const paragraphs = chunkTextResult.split('\n').map(p => p.trim()).filter(p => p.length > 30);
@@ -1334,7 +2361,29 @@ export async function formatLesson(
           } else if (hasDuplications && attempts < maxAttempts) {
             if (onStatus) onStatus(`אזהרה: מקטע ${globalIndex + 1} מכיל כפילויות. מנסה שוב (ניסיון ${attempts}/${maxAttempts})...`);
             chunkSystemInstruction += `\n\nCRITICAL WARNING: YOUR PREVIOUS OUTPUT WAS REJECTED BECAUSE IT CONTAINED DUPLICATED PARAGRAPHS. DO NOT REPEAT YOURSELF. DO NOT START OVER.`;
+          } else if (resultWordCount > maxFormattedWords && attempts < maxAttempts) {
+            if (onStatus) {
+              onStatus(
+                `אזהרה: מקטע ${globalIndex + 1} ארוך מדי (${resultWordCount} מילים; מותר עד ~${maxFormattedWords}). מנסה שוב (${attempts}/${maxAttempts})...`
+              );
+            }
+            chunkSystemInstruction += `\n\nCRITICAL WARNING: OUTPUT TOO LONG (${resultWordCount} words, max ~${maxFormattedWords}). DO NOT PAD, DO NOT REPEAT WORDS OR PHRASES TO INFLATE LENGTH. TRANSCRIBE THE SOURCE ONCE, FAITHFULLY.`;
+          } else if (isRunawayRepetitiveOutput(chunkTextResult) && attempts < maxAttempts) {
+            if (onStatus) {
+              onStatus(`אזהרה: מקטע ${globalIndex + 1} — זוהתה חזרה חריגה על אותה מילה. מנסה שוב (${attempts}/${maxAttempts})...`);
+            }
+            chunkSystemInstruction += `\n\nCRITICAL WARNING: YOUR OUTPUT WAS REJECTED BECAUSE ONE WORD DOMINATED THE TEXT (MODEL STUCK IN A LOOP). OUTPUT NORMAL PROSE ONLY — NO REPEATED SINGLE-WORD FILLERS.`;
           } else {
+            if (resultWordCount > maxFormattedWords || isRunawayRepetitiveOutput(chunkTextResult)) {
+              reportTranscriptionRuntimeError(
+                'FORMAT_RUNAWAY_ERROR',
+                `Phase 2 chunk ${globalIndex + 1}: output still too long or runaway-repetitive after ${maxAttempts} attempts.`,
+                { resultWordCount, maxFormattedWords, chunkWordCount }
+              );
+              throw new Error(
+                `מקטע ${globalIndex + 1}: הפלט נדחה — ארוך מדי או חזרתיות חריגה — לאחר ${maxAttempts} ניסיונות.`
+              );
+            }
             isValid = true;
           }
         }

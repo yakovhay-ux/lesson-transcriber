@@ -1,8 +1,12 @@
 import React, { StrictMode, type ErrorInfo, type ReactNode } from 'react';
-import {createRoot} from 'react-dom/client';
+import { createRoot, type Root } from 'react-dom/client';
 import App, { reportRuntimeError } from './App.tsx';
 import './index.css';
+import VConsole from 'vconsole';
 import { registerSW } from 'virtual:pwa-register';
+
+/** Floating debug console (all viewports); Log tab supports per-line copy in vConsole 3.5+. */
+new VConsole();
 
 const shouldCheckForSwUpdates = import.meta.env.PROD;
 
@@ -115,7 +119,13 @@ const updateSW = registerSW({
   },
 });
 
-createRoot(document.getElementById('root')!).render(
+const rootEl = document.getElementById('root')!;
+type MainWindow = Window & { __APP_REACT_ROOT__?: Root };
+const w = window as MainWindow;
+const root = w.__APP_REACT_ROOT__ ?? createRoot(rootEl);
+w.__APP_REACT_ROOT__ = root;
+
+root.render(
   <StrictMode>
     <RootErrorBoundary>
       <App />
